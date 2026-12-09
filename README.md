@@ -9,6 +9,14 @@ Operate your live, signed-in Google Chrome browser from **Antigravity** — feat
 
 ---
 
+## Live Demo Screenshots
+
+![Antigravity in Chrome controlling a live React app with glowing border, top indicator bar, and animated virtual cursor](./docs/images/01-active-control.png)
+
+![Antigravity in Chrome browsing documentation with virtual cursor and takeover indicator](./docs/images/02-docs-browsing.png)
+
+---
+
 ## Highlights
 
 - **Dedicated `Antigravity` Tab Group**: Every controlled tab is grouped under a customizable `Antigravity` Chrome Tab Group. Dragging a tab out of the group immediately revokes automation control and detaches the debugger.
