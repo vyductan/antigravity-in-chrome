@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Antigravity in Chrome</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <div class="brand-badge">A</div>
+          <div>
+            <h1>Antigravity in Chrome</h1>
+            <div class="status-row">
+              <span id="connDot" class="dot dot-offline"></span>
+              <span id="connText" class="status-text">Bridge offline</span>
+            </div>
+          </div>
+        </div>
+        <button id="pinDefaultBtn" class="btn btn-ghost btn-sm" type="button" title="Pin this Chrome profile as default">
+          Pin Default
+        </button>
+      </header>
+
+      <section class="card profile-card">
+        <div class="card-row">
+          <div>
+            <div class="label">Chrome Profile</div>
+            <div class="profile-meta">
+              <code id="profileIdValue">—</code>
+              <button id="copyProfileBtn" class="btn btn-ghost btn-xs" type="button">Copy ID</button>
+            </div>
+          </div>
+        </div>
+        <div class="input-row">
+          <input id="profileNameInput" type="text" placeholder="Profile label (e.g. Work, Personal)" />
+          <button id="saveProfileNameBtn" class="btn btn-secondary btn-sm" type="button">Save</button>
+        </div>
+      </section>
+
+      <section class="actions-bar">
+        <button id="shareActiveTabBtn" class="btn btn-primary btn-full" type="button">
+          Share Active Tab (⌥⇧A)
+        </button>
+      </section>
+
+      <section class="card">
+        <div class="section-header">
+          <h2>Controlled Tabs</h2>
+          <span id="tabCountBadge" class="badge">0</span>
+        </div>
+        <div id="controlledTabsList" class="tabs-list">
+          <div class="empty-state">No tabs currently controlled by Antigravity.</div>
+        </div>
+      </section>
+
+      <details class="card settings-card">
+        <summary class="section-header clickable">
+          <h2>Bridge &amp; Safety Settings</h2>
+          <span class="chevron">▾</span>
+        </summary>
+        <div class="settings-body">
+          <label class="field">
+            <span>Tab Group Color</span>
+            <select id="groupColorSelect">
+              <option value="blue">Blue</option>
+              <option value="cyan">Cyan</option>
+              <option value="purple">Purple</option>
+              <option value="green">Green</option>
+              <option value="orange">Orange</option>
+              <option value="pink">Pink</option>
+              <option value="yellow">Yellow</option>
+              <option value="red">Red</option>
+              <option value="grey">Grey</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Idle Debugger Auto-Detach (seconds)</span>
+            <input id="idleDetachInput" type="number" min="5" max="600" value="30" />
+          </label>
+
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">Allow JS Evaluate</div>
+              <div class="toggle-sub">Disabled by default for security</div>
+            </div>
+            <input id="allowEvaluateToggle" type="checkbox" />
+          </label>
+
+          <label class="field">
+            <span>Blocked URL Patterns (one per line)</span>
+            <textarea id="blocklistTextarea" rows="4" spellcheck="false"></textarea>
+          </label>
+
+          <div class="divider"></div>
+
+          <label class="field">
+            <span>Bridge Port</span>
+            <input id="bridgePortInput" type="number" min="1024" max="65535" value="41925" />
+          </label>
+
+          <label class="field">
+            <span>Manual Secret Override (optional if setup ran)</span>
+            <input id="secretOverrideInput" type="password" placeholder="Leave blank to use local-secret.json" />
+          </label>
+
+          <div class="settings-actions">
+            <button id="saveSettingsBtn" class="btn btn-primary btn-sm" type="button">Save Settings</button>
+            <button id="reconnectBtn" class="btn btn-secondary btn-sm" type="button">Reconnect</button>
+          </div>
+          <div id="settingsStatus" class="hint-text"></div>
+        </div>
+      </details>
+
+      <section class="card">
+        <div class="section-header">
+          <h2>Activity Log</h2>
+          <span id="logCountBadge" class="badge">0</span>
+        </div>
+        <div id="logsList" class="logs-list">
+          <div class="empty-state">Waiting for activity…</div>
+        </div>
+      </section>
+    </div>
+
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

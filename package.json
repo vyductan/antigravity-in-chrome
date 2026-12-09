@@ -1,0 +1,40 @@
+{
+  "name": "antigravity-in-chrome",
+  "version": "1.0.0",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "description": "Chrome MV3 Extension, Local HMAC MCP Bridge, and Antigravity Plugin with Tab Groups, Virtual Cursor, and Takeover Indicator.",
+  "homepage": "https://github.com/vyductan/antigravity-in-chrome#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vyductan/antigravity-in-chrome.git"
+  },
+  "scripts": {
+    "build:icons": "node scripts/generate-icons.mjs",
+    "build:bridge": "tsc -p tsconfig.bridge.json",
+    "build:extension": "node scripts/generate-icons.mjs && node scripts/build-extension.mjs",
+    "build": "pnpm run build:bridge && pnpm run build:extension",
+    "typecheck": "tsc -p tsconfig.bridge.json --noEmit && tsc -p tsconfig.extension.json --noEmit",
+    "test": "pnpm run build:bridge && node --test test/*.test.mjs",
+    "setup": "node scripts/setup.mjs",
+    "install-plugin": "node scripts/install-plugin.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "ws": "^8.18.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.315",
+    "@types/node": "^22.13.10",
+    "@types/ws": "^8.18.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

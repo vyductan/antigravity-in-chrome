@@ -1,0 +1,298 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { WebSocket } from 'ws';
+import {
+  signRequestHeaders,
+  signWsConnectQuery
+} from '../dist/shared/index.js';
+import { loadOrCreateBridgeConfig } from '../dist/bridge/config.js';
+import { AntigravityHubClient, AntigravityHubServer } from '../dist/bridge/hub.js';
+
+function createTempHubEnv() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-chrome-hub-test-'));
+  process.env.AGY_CHROME_CONFIG_DIR = tmpDir;
+  process.env.AGY_CHROME_PORT = '0';
+  const config = loadOrCreateBridgeConfig();
+  return { tmpDir, config };
+}
+
+async function connectMockExtension(params) {
+  const { port, secret, profileId, profileName, origin, onCommand } = params;
+  const ts = String(Date.now());
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const sig = await signWsConnectQuery(secret, {
+    role: 'extension',
+    profileId,
+    ts,
+    nonce
+  });
+  const url = `ws://127.0.0.1:${port}/ws?role=extension&profileId=${encodeURIComponent(
+    profileId
+  )}&profileName=${encodeURIComponent(profileName)}&ts=${ts}&nonce=${nonce}&sig=${sig}`;
+
+  return await new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, { headers: { Origin: origin } });
+    ws.once('open', () => {
+      ws.send(
+        JSON.stringify({
+          type: 'extension.status',
+          status: {
+            extensionId: origin.replace('chrome-extension://', ''),
+            profileId,
+            profileName,
+            version: '1.0.0',
+            groupId: 1,
+            groupColor: 'blue',
+            allowEvaluate: false,
+            controlledTabs: [],
+            blocklist: [],
+            updatedAt: Date.now()
+          }
+        })
+      );
+      resolve(ws);
+    });
+    ws.once('unexpected-response', (_req, res) => {
+      reject(new Error(`HTTP_${res.statusCode}`));
+    });
+    ws.once('error', (err) => {
+      reject(err);
+    });
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === 'command.request' && onCommand) {
+        onCommand(ws, msg.request);
+      }
+    });
+  });
+}
+
+test('AntigravityHubServer security: origin check, HMAC auth, replay protection, and extension ID pinning', async () => {
+  const { tmpDir, config } = createTempHubEnv();
+  const hub = new AntigravityHubServer(config);
+  await hub.start();
+  const port = hub.getPort();
+
+  try {
+    // 1. Origin: https://evil.com -> 403
+    const evilRes = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { Origin: 'https://evil.com' }
+    });
+    assert.equal(evilRes.status, 403);
+
+    // 2. No HMAC -> 401
+    const unauthRes = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(unauthRes.status, 401);
+
+    // 3. Valid HMAC -> 200, and replay with same headers -> 401
+    const signedHeaders = await signRequestHeaders(config.secret, 'GET', '/health', '');
+    const okRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: signedHeaders });
+    assert.equal(okRes.status, 200);
+    const replayRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: signedHeaders });
+    assert.equal(replayRes.status, 401);
+
+    // 4. Unauthenticated WS -> rejected (401)
+    await assert.rejects(
+      () =>
+        new Promise((_res, rej) => {
+          const badWs = new WebSocket(`ws://127.0.0.1:${port}/ws?role=extension&profileId=agp_1`);
+          badWs.once('unexpected-response', (_req, res) => rej(new Error(`HTTP_${res.statusCode}`)));
+          badWs.once('error', rej);
+        }),
+      /HTTP_401/
+    );
+
+    // 5. Connect valid extension -> succeeds & pins extension ID
+    const pinnedId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const ext1 = await connectMockExtension({
+      port,
+      secret: config.secret,
+      profileId: 'agp_work',
+      profileName: 'Work',
+      origin: `chrome-extension://${pinnedId}`
+    });
+    assert.deepEqual(config.allowedExtensionIds, [pinnedId]);
+
+    // 6. Rogue extension ID with same secret -> 403
+    await assert.rejects(
+      () =>
+        connectMockExtension({
+          port,
+          secret: config.secret,
+          profileId: 'agp_rogue',
+          profileName: 'Rogue',
+          origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        }),
+      /HTTP_403/
+    );
+
+    ext1.close();
+  } finally {
+    await hub.close();
+    delete process.env.AGY_CHROME_CONFIG_DIR;
+    delete process.env.AGY_CHROME_PORT;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Multi-profile routing, secondary HubClient multiplexing, and batch abort propagation', async () => {
+  const { tmpDir, config } = createTempHubEnv();
+  const hub = new AntigravityHubServer(config);
+  await hub.start();
+  const port = hub.getPort();
+  const clientConfig = { ...config, port };
+
+  const extId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const extWork = await connectMockExtension({
+    port,
+    secret: config.secret,
+    profileId: 'agp_work',
+    profileName: 'Work',
+    origin: `chrome-extension://${extId}`,
+    onCommand: (ws, req) => {
+      if (req.command === 'list_tabs') {
+        ws.send(
+          JSON.stringify({
+            type: 'command.response',
+            response: {
+              id: req.id,
+              ok: true,
+              result: {
+                tabs: [
+                  {
+                    tabId: 101,
+                    windowId: 1,
+                    title: 'Work Tab',
+                    url: 'https://work.local',
+                    active: true,
+                    groupId: 1,
+                    controlled: true
+                  }
+                ]
+              }
+            }
+          })
+        );
+        return;
+      }
+      if (req.command === 'batch') {
+        ws.send(
+          JSON.stringify({
+            type: 'command.response',
+            response: {
+              id: req.id,
+              ok: false,
+              error: { code: 'TAB_PAUSED', message: 'Tab 101 paused by user' }
+            }
+          })
+        );
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'command.response',
+          response: {
+            id: req.id,
+            ok: true,
+            result: { echoedBy: 'agp_work', command: req.command }
+          }
+        })
+      );
+    }
+  });
+
+  const extPersonal = await connectMockExtension({
+    port,
+    secret: config.secret,
+    profileId: 'agp_personal',
+    profileName: 'Personal',
+    origin: `chrome-extension://${extId}`,
+    onCommand: (ws, req) => {
+      if (req.command === 'list_tabs') {
+        ws.send(
+          JSON.stringify({
+            type: 'command.response',
+            response: {
+              id: req.id,
+              ok: true,
+              result: {
+                tabs: [
+                  {
+                    tabId: 202,
+                    windowId: 2,
+                    title: 'Personal Tab',
+                    url: 'https://personal.local',
+                    active: true,
+                    groupId: 2,
+                    controlled: false
+                  }
+                ]
+              }
+            }
+          })
+        );
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'command.response',
+          response: {
+            id: req.id,
+            ok: true,
+            result: { echoedBy: 'agp_personal', command: req.command }
+          }
+        })
+      );
+    }
+  });
+
+  const client = new AntigravityHubClient(clientConfig);
+  await client.connect();
+
+  try {
+    // Wait briefly for initial status frames to settle
+    await new Promise((r) => setTimeout(r, 50));
+
+    // list_tabs aggregates both profiles
+    const allTabs = await client.sendCommand('list_tabs', {});
+    assert.equal(allTabs.tabs.length, 2);
+
+    // Ambiguous open_tab without profileId or defaultProfileId fails cleanly
+    await assert.rejects(
+      () => hub.sendCommand('open_tab', { url: 'https://example.com' }),
+      /Multiple Chrome profiles are connected/
+    );
+
+    // Explicit profileId routes to Personal via secondary HubClient
+    const personalRes = await client.sendCommand(
+      'open_tab',
+      { url: 'https://example.com' },
+      10_000,
+      'agp_personal'
+    );
+    assert.equal(personalRes.echoedBy, 'agp_personal');
+
+    // Pin default profile to Work -> omitted profileId routes to Work
+    await client.setDefaultProfile('agp_work');
+    const workRes = await client.sendCommand('open_tab', { url: 'https://example.com' });
+    assert.equal(workRes.echoedBy, 'agp_work');
+
+    // Batch abort error propagates cleanly
+    await assert.rejects(
+      () => client.sendCommand('batch', { tabId: 101, steps: [{ action: 'click', x: 10, y: 10 }] }),
+      /Tab 101 paused by user/
+    );
+  } finally {
+    await client.close();
+    extWork.close();
+    extPersonal.close();
+    await hub.close();
+    delete process.env.AGY_CHROME_CONFIG_DIR;
+    delete process.env.AGY_CHROME_PORT;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

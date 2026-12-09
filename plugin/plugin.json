@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-in-chrome",
+  "displayName": "Antigravity in Chrome",
+  "version": "1.0.0",
+  "description": "Operate your live Chrome browser from Antigravity with Tab Groups, animated cursor, glowing takeover indicator bar, and local HMAC bridge.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check my open Chrome tabs and summarize the active page",
+    "Open localhost:3000 in the Antigravity Tab Group and check console/network diagnostics",
+    "Attach to my active Chrome tab and help fill out the form"
+  ]
+}
