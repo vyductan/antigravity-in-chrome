@@ -10,6 +10,7 @@ import {
 interface PanelStateResponse {
   ok: boolean;
   connected: boolean;
+  lastError?: string | null;
   settings: ExtensionSettings;
   controlledTabs: ControlledTabInfo[];
   bridgeState: BridgeStateSnapshot | null;
@@ -170,7 +171,7 @@ function renderState(res: PanelStateResponse): void {
   connDot.className = `dot ${res.connected ? 'dot-online' : 'dot-offline'}`;
   connText.textContent = res.connected
     ? `Bridge connected (:${res.settings.bridgePort})`
-    : `Bridge offline (:${res.settings.bridgePort})`;
+    : res.lastError || `Bridge offline (:${res.settings.bridgePort})`;
 
   profileIdValue.textContent = res.settings.profileId;
 

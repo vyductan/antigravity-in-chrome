@@ -4,6 +4,7 @@ import {
   prescreenUrl,
   randomNonceHex,
   scrubSensitiveUrl,
+  signRequestHeaders,
   signWsConnectQuery,
   type ActivityLogEntry,
   type BatchStep,
@@ -92,6 +93,8 @@ let ws: WebSocket | null = null;
 let connectInFlight: Promise<void> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
+let nextRetryAllowedAt = 0;
+let lastConnectError: string | null = null;
 let latestBridgeState: BridgeStateSnapshot | null = null;
 let nextGrantEpoch = 1;
 let offscreenState: 'idle' | 'creating' | 'open' | 'closing' = 'idle';
@@ -324,13 +327,31 @@ async function broadcastStatus(): Promise<void> {
 
 function scheduleReconnect(): void {
   if (reconnectTimer !== null) return;
-  const delays = [1000, 2000, 5000, 10000];
+  const delays = [2000, 5000, 10000, 15000, 30000];
   const delay = delays[Math.min(reconnectAttempt, delays.length - 1)];
   reconnectAttempt += 1;
+  nextRetryAllowedAt = Date.now() + delay;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    void connectBridge();
+    void connectBridge(false);
   }, delay);
+}
+
+async function probeBridgeHealth(
+  port: number,
+  secret: string
+): Promise<{ ok: boolean; status?: number }> {
+  try {
+    const headers = await signRequestHeaders(secret, 'GET', '/health', '');
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(1500)
+    });
+    return { ok: res.ok, status: res.status };
+  } catch {
+    return { ok: false };
+  }
 }
 
 async function connectBridge(forceReconnect = false): Promise<void> {
@@ -343,6 +364,13 @@ async function connectBridge(forceReconnect = false): Promise<void> {
 
   const run = (async () => {
     await ensureInitialized();
+
+    if (forceReconnect) {
+      reconnectAttempt = 0;
+      nextRetryAllowedAt = 0;
+    } else if (Date.now() < nextRetryAllowedAt) {
+      return;
+    }
 
     if (forceReconnect && ws) {
       try {
@@ -364,6 +392,17 @@ async function connectBridge(forceReconnect = false): Promise<void> {
 
     const pairing = await loadPairingConfig();
     if (!pairing) {
+      return;
+    }
+
+    const probe = await probeBridgeHealth(pairing.port, pairing.secret);
+    if (!probe.ok) {
+      lastConnectError =
+        probe.status === 401
+          ? 'Bridge auth failed (401) — check secret or restart Antigravity MCP'
+          : null;
+      void chrome.runtime.sendMessage({ type: 'panel.refresh' }).catch(() => {});
+      scheduleReconnect();
       return;
     }
 
@@ -389,6 +428,8 @@ async function connectBridge(forceReconnect = false): Promise<void> {
       socket.addEventListener('open', () => {
         if (ws !== socket) return;
         reconnectAttempt = 0;
+        nextRetryAllowedAt = 0;
+        lastConnectError = null;
         addLocalLog('info', `Connected to bridge (:${pairing.port})`);
         void broadcastStatus();
       });
@@ -1460,6 +1501,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
       sendResponse({
         ok: true,
         connected: ws !== null && ws.readyState === WebSocket.OPEN,
+        lastError: lastConnectError,
         settings: cachedSettings,
         controlledTabs,
         bridgeState: latestBridgeState,
