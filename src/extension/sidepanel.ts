@@ -32,6 +32,9 @@ const profileNameInput = el<HTMLInputElement>('profileNameInput');
 const saveProfileNameBtn = el<HTMLButtonElement>('saveProfileNameBtn');
 const shareActiveTabBtn = el<HTMLButtonElement>('shareActiveTabBtn');
 const tabCountBadge = el<HTMLSpanElement>('tabCountBadge');
+const bulkTabActions = el<HTMLDivElement>('bulkTabActions');
+const detachAllBtn = el<HTMLButtonElement>('detachAllBtn');
+const closeAllBtn = el<HTMLButtonElement>('closeAllBtn');
 const controlledTabsList = el<HTMLDivElement>('controlledTabsList');
 const groupColorSelect = el<HTMLSelectElement>('groupColorSelect');
 const idleDetachInput = el<HTMLInputElement>('idleDetachInput');
@@ -54,6 +57,7 @@ async function sendPanelMessage<T = unknown>(msg: Record<string, unknown>): Prom
 
 function renderControlledTabs(tabs: ControlledTabInfo[]): void {
   tabCountBadge.textContent = String(tabs.length);
+  bulkTabActions.hidden = tabs.length === 0;
   controlledTabsList.replaceChildren();
 
   if (tabs.length === 0) {
@@ -77,15 +81,33 @@ function renderControlledTabs(tabs: ControlledTabInfo[]): void {
 
     const pill = document.createElement('span');
     const pillClass =
-      tab.mode === 'paused' || tab.mode === 'waiting_human'
-        ? 'pill-paused'
-        : tab.mode === 'finished'
-          ? 'pill-finished'
-          : 'pill-working';
+      tab.mode === 'working'
+        ? 'pill-working'
+        : tab.mode === 'waiting_human'
+          ? 'pill-waiting'
+          : tab.mode === 'finished'
+            ? 'pill-finished'
+            : 'pill-idle';
+    const pillLabel =
+      tab.mode === 'working'
+        ? 'working'
+        : tab.mode === 'waiting_human'
+          ? 'your turn'
+          : tab.mode === 'finished'
+            ? 'finished'
+            : 'active';
     pill.className = `tab-pill ${pillClass}`;
-    pill.textContent = tab.mode;
+    pill.textContent = pillLabel;
 
-    top.append(title, pill);
+    if (tab.groupTitle && tab.groupTitle !== 'Antigravity') {
+      const groupTag = document.createElement('span');
+      groupTag.className = 'tab-group-tag';
+      groupTag.textContent = tab.groupTitle;
+      groupTag.title = tab.groupTitle;
+      top.append(title, groupTag, pill);
+    } else {
+      top.append(title, pill);
+    }
 
     const url = document.createElement('div');
     url.className = 'tab-url';
@@ -103,20 +125,6 @@ function renderControlledTabs(tabs: ControlledTabInfo[]): void {
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
     });
 
-    const togglePauseBtn = document.createElement('button');
-    togglePauseBtn.type = 'button';
-    togglePauseBtn.className = 'btn btn-secondary btn-xs';
-    const isPaused = tab.mode === 'paused' || tab.mode === 'waiting_human';
-    togglePauseBtn.textContent = isPaused ? 'Resume AI' : 'Pause AI';
-    togglePauseBtn.addEventListener('click', async () => {
-      await sendPanelMessage({
-        type: 'panel.setTabPaused',
-        tabId: tab.tabId,
-        paused: !isPaused
-      });
-      await refreshState();
-    });
-
     const detachBtn = document.createElement('button');
     detachBtn.type = 'button';
     detachBtn.className = 'btn btn-danger btn-xs';
@@ -126,7 +134,29 @@ function renderControlledTabs(tabs: ControlledTabInfo[]): void {
       await refreshState();
     });
 
-    controls.append(focusBtn, togglePauseBtn, detachBtn);
+    if (tab.mode === 'working') {
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'btn btn-danger btn-xs';
+      stopBtn.textContent = 'Stop';
+      stopBtn.addEventListener('click', async () => {
+        await sendPanelMessage({ type: 'panel.stopTab', tabId: tab.tabId });
+        await refreshState();
+      });
+      controls.append(focusBtn, stopBtn, detachBtn);
+    } else if (tab.mode === 'waiting_human') {
+      const doneBtn = document.createElement('button');
+      doneBtn.type = 'button';
+      doneBtn.className = 'btn btn-primary btn-xs';
+      doneBtn.textContent = 'Done';
+      doneBtn.addEventListener('click', async () => {
+        await sendPanelMessage({ type: 'panel.resumeTakeover', tabId: tab.tabId });
+        await refreshState();
+      });
+      controls.append(focusBtn, doneBtn, detachBtn);
+    } else {
+      controls.append(focusBtn, detachBtn);
+    }
     item.append(top, url, controls);
     controlledTabsList.appendChild(item);
   }
@@ -258,6 +288,16 @@ shareActiveTabBtn.addEventListener('click', async () => {
   if (!res?.ok && res?.error) {
     settingsStatus.textContent = res.error;
   }
+  await refreshState();
+});
+
+detachAllBtn.addEventListener('click', async () => {
+  await sendPanelMessage({ type: 'panel.detachAllTabs' });
+  await refreshState();
+});
+
+closeAllBtn.addEventListener('click', async () => {
+  await sendPanelMessage({ type: 'panel.closeAllTabs' });
   await refreshState();
 });
 

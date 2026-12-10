@@ -311,12 +311,17 @@ details.settings-card[open] > summary {
   flex: none;
 }
 
+.pill-idle {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--muted);
+}
+
 .pill-working {
   background: rgba(59, 130, 246, 0.18);
   color: #60a5fa;
 }
 
-.pill-paused {
+.pill-waiting {
   background: rgba(245, 158, 11, 0.18);
   color: #fbbf24;
 }
@@ -324,6 +329,31 @@ details.settings-card[open] > summary {
 .pill-finished {
   background: rgba(16, 185, 129, 0.18);
   color: #34d399;
+}
+
+.bulk-actions {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.bulk-actions[hidden] {
+  display: none;
+}
+
+.tab-group-tag {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  max-width: 110px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: none;
 }
 
 .tab-controls {

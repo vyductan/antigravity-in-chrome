@@ -31,6 +31,12 @@
         "default": "Alt+Shift+A"
       },
       "description": "Share or detach active tab with Antigravity"
+    },
+    "stop-automation": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "Stop active Antigravity automation"
     }
   },
   "permissions": [

@@ -1,8 +1,13 @@
 import {
   DEFAULT_BLOCKLIST_PATTERNS,
+  DEFAULT_TAB_GROUP_TITLE,
+  formatGroupTitleWithStatus,
   normalizeBlocklist,
+  pickSessionGroupColor,
   prescreenUrl,
   randomNonceHex,
+  resolveWindowSize,
+  sanitizeGroupTitle,
   scrubSensitiveUrl,
   signRequestHeaders,
   signWsConnectQuery,
@@ -14,7 +19,10 @@ import {
   type ControlledTabInfo,
   type ExtensionSettings,
   type ExtensionStatus,
+  type IndicatorPosition,
+  type TabGroupColor,
   type TakeoverMode,
+  type WindowSizePreset,
   type WireMessage
 } from '../shared/index.js';
 import {
@@ -24,11 +32,13 @@ import {
   clearTabCdpState,
   detachDebugger,
   dispatchClick,
+  dispatchDrag,
   dispatchHover,
   dispatchKey,
   dispatchScroll,
   dispatchType,
   evaluateExpression,
+  extractPageText,
   getDiagnostics,
   isDebuggerAttached,
   handleDebuggerDetached,
@@ -39,15 +49,18 @@ import {
   waitForCondition
 } from './cdp.js';
 
-const TAB_GROUP_TITLE = 'Antigravity';
 const KEEPALIVE_ALARM = 'agy-chrome-keepalive';
 const MENU_SHARE_ID = 'agy-chrome-share-tab';
+const OVERLAY_IDLE_LINGER_MS = 2200;
+const FINISHED_LINGER_MS = 3500;
+const IDLE_SESSION_DETACH_MS = 30 * 60 * 1000;
 
 const DEFAULT_SETTINGS: ExtensionSettings = {
   bridgePort: 41925,
   profileId: '',
   profileName: 'Chrome Profile',
   groupColor: 'blue',
+  indicatorPosition: 'top',
   allowEvaluate: false,
   idleDetachSec: 30,
   blocklist: [...DEFAULT_BLOCKLIST_PATTERNS]
@@ -57,24 +70,32 @@ interface ControlledSession {
   tabId: number;
   windowId: number;
   groupId: number;
+  sessionKey: string;
+  groupTitle: string;
+  groupColor: TabGroupColor;
   grantEpoch: number;
   mode: TakeoverMode;
-  paused: boolean;
+  activeOps: number;
+  overlayHidden: boolean;
   activity: string;
   note?: string | null;
   lastDebuggerActivityAt: number;
+  lastActivityAt: number;
 }
 
 interface PersistedSessionRecord {
   tabId: number;
   windowId: number;
   groupId: number;
+  sessionKey?: string;
+  groupTitle?: string;
+  groupColor?: TabGroupColor;
   grantEpoch: number;
   mode: TakeoverMode;
-  paused: boolean;
   activity: string;
   note?: string | null;
   lastDebuggerActivityAt: number;
+  lastActivityAt?: number;
 }
 
 class CodedError extends Error {
@@ -101,6 +122,7 @@ let offscreenState: 'idle' | 'creating' | 'open' | 'closing' = 'idle';
 
 const sessions = new Map<number, ControlledSession>();
 const groupingInFlight = new Set<number>();
+const idleHideTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const takeoverWaiters = new Map<
   number,
   { resolve: (result: { resumed: boolean }) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -128,7 +150,20 @@ function addLocalLog(
 }
 
 async function persistSessionState(): Promise<void> {
-  const list: PersistedSessionRecord[] = Array.from(sessions.values()).map((s) => ({ ...s }));
+  const list: PersistedSessionRecord[] = Array.from(sessions.values()).map((s) => ({
+    tabId: s.tabId,
+    windowId: s.windowId,
+    groupId: s.groupId,
+    sessionKey: s.sessionKey,
+    groupTitle: s.groupTitle,
+    groupColor: s.groupColor,
+    grantEpoch: s.grantEpoch,
+    mode: s.mode,
+    activity: s.activity,
+    note: s.note ?? null,
+    lastDebuggerActivityAt: s.lastDebuggerActivityAt,
+    lastActivityAt: s.lastActivityAt
+  }));
   await chrome.storage.session
     .set({
       controlledSessions: list,
@@ -143,6 +178,7 @@ async function loadStateFromStorage(): Promise<void> {
     'profileId',
     'profileName',
     'groupColor',
+    'indicatorPosition',
     'allowEvaluate',
     'idleDetachSec',
     'blocklist',
@@ -169,6 +205,7 @@ async function loadStateFromStorage(): Promise<void> {
       typeof stored.groupColor === 'string' && stored.groupColor
         ? (stored.groupColor as ExtensionSettings['groupColor'])
         : DEFAULT_SETTINGS.groupColor,
+    indicatorPosition: stored.indicatorPosition === 'bottom' ? 'bottom' : 'top',
     allowEvaluate: Boolean(stored.allowEvaluate),
     idleDetachSec:
       typeof stored.idleDetachSec === 'number' && stored.idleDetachSec >= 5
@@ -196,16 +233,23 @@ async function loadStateFromStorage(): Promise<void> {
     for (const rec of sessData.controlledSessions as PersistedSessionRecord[]) {
       const tab = await chrome.tabs.get(rec.tabId).catch(() => null);
       if (tab && tab.id !== undefined) {
+        const restoredMode: TakeoverMode = rec.mode === 'finished' ? 'finished' : 'idle';
+        const now = Date.now();
         sessions.set(tab.id, {
           tabId: tab.id,
           windowId: tab.windowId,
           groupId: tab.groupId ?? rec.groupId,
+          sessionKey: typeof rec.sessionKey === 'string' && rec.sessionKey ? rec.sessionKey : 'default',
+          groupTitle: sanitizeGroupTitle(rec.groupTitle),
+          groupColor: (rec.groupColor || cachedSettings.groupColor) as TabGroupColor,
           grantEpoch: rec.grantEpoch,
-          mode: rec.mode,
-          paused: rec.paused,
-          activity: rec.activity,
-          note: rec.note ?? null,
-          lastDebuggerActivityAt: rec.lastDebuggerActivityAt || Date.now()
+          mode: restoredMode,
+          activeOps: 0,
+          overlayHidden: true,
+          activity: restoredMode === 'finished' ? rec.activity : '',
+          note: null,
+          lastDebuggerActivityAt: rec.lastDebuggerActivityAt || now,
+          lastActivityAt: rec.lastActivityAt || rec.lastDebuggerActivityAt || now
         });
       }
     }
@@ -289,6 +333,8 @@ async function buildControlledTabInfos(): Promise<ControlledTabInfo[]> {
       url: scrubSensitiveUrl(tab.url || ''),
       active: Boolean(tab.active),
       groupId: tab.groupId ?? session.groupId,
+      groupTitle: session.groupTitle,
+      groupColor: session.groupColor,
       grantEpoch: session.grantEpoch,
       mode: session.mode,
       activity: session.activity,
@@ -481,43 +527,189 @@ async function connectBridge(forceReconnect = false): Promise<void> {
   }
 }
 
-async function ensureTabInAntigravityGroup(tabId: number, windowId: number): Promise<number> {
+function clearIdleHideTimer(tabId: number): void {
+  const timer = idleHideTimers.get(tabId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    idleHideTimers.delete(tabId);
+  }
+}
+
+function scheduleIdleHide(tabId: number, delayMs: number): void {
+  clearIdleHideTimer(tabId);
+  const timer = setTimeout(() => {
+    idleHideTimers.delete(tabId);
+    void (async () => {
+      const live = sessions.get(tabId);
+      if (!live || live.activeOps > 0) return;
+
+      if (live.mode === 'working') {
+        live.mode = 'idle';
+        live.activity = '';
+        live.overlayHidden = true;
+        await persistSessionState();
+        await syncOverlayToTab(live);
+        await syncTabGroupPrefix(live.groupId);
+        await broadcastStatus();
+      } else if (live.mode === 'finished') {
+        live.overlayHidden = true;
+        await syncOverlayToTab(live);
+        await broadcastStatus();
+      }
+    })();
+  }, delayMs);
+  idleHideTimers.set(tabId, timer);
+}
+
+async function syncTabGroupPrefix(groupId: number): Promise<void> {
+  if (groupId < 0) return;
+  const members = Array.from(sessions.values()).filter((s) => s.groupId === groupId);
+  if (members.length === 0) return;
+
+  let status: 'idle' | 'working' | 'waiting_human' | 'finished' = 'idle';
+  if (members.some((m) => m.mode === 'waiting_human')) {
+    status = 'waiting_human';
+  } else if (members.some((m) => m.mode === 'working')) {
+    status = 'working';
+  } else if (members.some((m) => m.mode === 'finished')) {
+    status = 'finished';
+  }
+
+  const baseTitle = members[0].groupTitle || DEFAULT_TAB_GROUP_TITLE;
+  const nextTitle = formatGroupTitleWithStatus(baseTitle, status);
+
+  const current = await chrome.tabGroups.get(groupId).catch(() => null);
+  if (!current) return;
+  if (current.title !== nextTitle) {
+    await chrome.tabGroups.update(groupId, { title: nextTitle }).catch(() => {});
+  }
+}
+
+async function ensureTabInSessionGroup(
+  tabId: number,
+  windowId: number,
+  sessionKey: string,
+  requestedTitle?: string
+): Promise<{ groupId: number; groupTitle: string; groupColor: TabGroupColor }> {
   groupingInFlight.add(tabId);
   try {
-    const existingGroups = await chrome.tabGroups.query({ windowId, title: TAB_GROUP_TITLE });
+    const hasExplicitTitle = typeof requestedTitle === 'string' && requestedTitle.trim().length > 0;
+    const windowSessions = Array.from(sessions.values()).filter((s) => s.windowId === windowId);
+    const sameSessionMatch = windowSessions.find((s) => s.sessionKey === sessionKey && s.groupId >= 0);
+
+    let targetGroupId: number | null = null;
+    let baseTitle = hasExplicitTitle ? sanitizeGroupTitle(requestedTitle) : DEFAULT_TAB_GROUP_TITLE;
+    let color: TabGroupColor = cachedSettings.groupColor;
+
+    if (sameSessionMatch) {
+      const liveGroup = await chrome.tabGroups.get(sameSessionMatch.groupId).catch(() => null);
+      if (liveGroup) {
+        targetGroupId = liveGroup.id;
+        baseTitle = hasExplicitTitle
+          ? sanitizeGroupTitle(requestedTitle)
+          : sameSessionMatch.groupTitle || DEFAULT_TAB_GROUP_TITLE;
+        color = sameSessionMatch.groupColor || (liveGroup.color as TabGroupColor) || cachedSettings.groupColor;
+      }
+    }
+
+    if (targetGroupId === null) {
+      const existingWindowGroups = await chrome.tabGroups.query({ windowId }).catch(() => []);
+      const groupOwners = new Map<number, string>();
+      const usedColors = new Set<TabGroupColor>();
+
+      for (const s of windowSessions) {
+        if (s.groupId >= 0) {
+          groupOwners.set(s.groupId, s.sessionKey);
+          if (s.sessionKey !== sessionKey) {
+            usedColors.add(s.groupColor);
+          }
+        }
+      }
+
+      const matchingUnowned = existingWindowGroups.find((g) => {
+        const owner = groupOwners.get(g.id);
+        return sanitizeGroupTitle(g.title) === baseTitle && (!owner || owner === sessionKey);
+      });
+
+      if (matchingUnowned) {
+        targetGroupId = matchingUnowned.id;
+        color =
+          sessionKey === 'default'
+            ? cachedSettings.groupColor
+            : pickSessionGroupColor(cachedSettings.groupColor, usedColors);
+      } else {
+        color =
+          sessionKey === 'default'
+            ? cachedSettings.groupColor
+            : pickSessionGroupColor(cachedSettings.groupColor, usedColors);
+      }
+    }
+
     let groupId: number;
-    if (existingGroups.length > 0) {
-      groupId = existingGroups[0].id;
+    if (targetGroupId !== null) {
+      groupId = targetGroupId;
       const tab = await chrome.tabs.get(tabId);
       if (tab.groupId !== groupId) {
         await chrome.tabs.group({ groupId, tabIds: [tabId] });
       }
-      await chrome.tabGroups
-        .update(groupId, { color: cachedSettings.groupColor, collapsed: false })
-        .catch(() => {});
+      await chrome.tabGroups.update(groupId, { color, collapsed: false }).catch(() => {});
     } else {
       groupId = await chrome.tabs.group({ tabIds: [tabId] });
       await chrome.tabGroups
         .update(groupId, {
-          title: TAB_GROUP_TITLE,
-          color: cachedSettings.groupColor,
+          title: baseTitle,
+          color,
           collapsed: false
         })
         .catch(() => {});
     }
-    return groupId;
+
+    const currentSession = sessions.get(tabId);
+    if (currentSession) {
+      currentSession.groupId = groupId;
+      currentSession.groupTitle = baseTitle;
+      currentSession.groupColor = color;
+    }
+
+    if (hasExplicitTitle) {
+      for (const s of sessions.values()) {
+        if (s.groupId === groupId) {
+          s.groupTitle = baseTitle;
+        }
+      }
+    }
+
+    const groupMembers = Array.from(sessions.values()).filter((s) => s.groupId === groupId);
+    if (groupMembers.length > 0) {
+      await syncTabGroupPrefix(groupId);
+    } else {
+      await chrome.tabGroups.update(groupId, { title: baseTitle }).catch(() => {});
+    }
+
+    return { groupId, groupTitle: baseTitle, groupColor: color };
   } finally {
     groupingInFlight.delete(tabId);
   }
 }
 
 async function syncOverlayToTab(session: ControlledSession): Promise<void> {
+  if (session.mode === 'idle' || session.mode === 'hidden' || session.overlayHidden) {
+    await chrome.tabs
+      .sendMessage(session.tabId, {
+        type: 'overlay.apply',
+        state: { mode: 'hidden', activity: '' }
+      })
+      .catch(() => {});
+    return;
+  }
+
   const payload = {
     type: 'overlay.apply',
     state: {
       mode: session.mode,
       activity: session.activity,
-      note: session.note ?? null
+      note: session.note ?? null,
+      position: cachedSettings.indicatorPosition ?? 'top'
     }
   };
 
@@ -534,23 +726,120 @@ async function syncOverlayToTab(session: ControlledSession): Promise<void> {
   }
 }
 
-async function sendPointerToTab(
-  tabId: number,
-  pointer: { kind: 'move' | 'down' | 'up'; x: number; y: number; tag?: string }
-): Promise<void> {
-  await chrome.tabs.sendMessage(tabId, { type: 'overlay.pointer', pointer }).catch(() => {});
-}
-
-async function setAgentBusyOnTab(tabId: number, active: boolean): Promise<void> {
+async function setOverlayCaptureHidden(tabId: number, hidden: boolean): Promise<void> {
   await Promise.race([
-    chrome.tabs.sendMessage(tabId, { type: 'overlay.agentBusy', active }).catch(() => {}),
+    chrome.tabs.sendMessage(tabId, { type: 'overlay.captureHidden', hidden }).catch(() => {}),
     new Promise((resolve) => setTimeout(resolve, 250))
   ]);
 }
 
+async function sendPointerToTab(
+  tabId: number,
+  pointer: { kind: 'move' | 'down' | 'up'; x: number; y: number; tag?: string }
+): Promise<number> {
+  try {
+    const res = (await chrome.tabs.sendMessage(tabId, { type: 'overlay.pointer', pointer })) as
+      | { durationMs?: number }
+      | undefined;
+    return typeof res?.durationMs === 'number' ? res.durationMs : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function withWorkingState<T>(
+  session: ControlledSession,
+  fn: () => Promise<T>
+): Promise<T> {
+  clearIdleHideTimer(session.tabId);
+  session.activeOps += 1;
+  session.mode = 'working';
+  session.overlayHidden = false;
+  session.note = null;
+  session.lastActivityAt = Date.now();
+  void syncTabGroupPrefix(session.groupId);
+  try {
+    return await fn();
+  } finally {
+    session.activeOps = Math.max(0, session.activeOps - 1);
+    const live = sessions.get(session.tabId);
+    if (live && live.activeOps === 0 && live.mode === 'working') {
+      scheduleIdleHide(live.tabId, OVERLAY_IDLE_LINGER_MS);
+    }
+  }
+}
+
+async function stopTabExecution(tabId: number): Promise<void> {
+  clearIdleHideTimer(tabId);
+  const session = sessions.get(tabId);
+  if (!session) return;
+
+  session.grantEpoch = ++nextGrantEpoch;
+  session.activeOps = 0;
+  session.mode = 'idle';
+  session.overlayHidden = true;
+  session.activity = '';
+  session.note = null;
+  session.lastActivityAt = Date.now();
+  await detachDebugger(tabId);
+  await persistSessionState();
+  await syncOverlayToTab(session);
+  await syncTabGroupPrefix(session.groupId);
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(
+      JSON.stringify({
+        type: 'takeover.event',
+        tabId,
+        profileId: cachedSettings.profileId,
+        grantEpoch: session.grantEpoch,
+        event: 'stopped'
+      } satisfies WireMessage)
+    );
+  }
+  await broadcastStatus();
+}
+
+async function resumeHumanTakeover(tabId: number): Promise<void> {
+  clearIdleHideTimer(tabId);
+  const session = sessions.get(tabId);
+  if (!session) return;
+
+  session.mode = 'idle';
+  session.overlayHidden = true;
+  session.note = null;
+  session.activity = '';
+  session.lastActivityAt = Date.now();
+  const waiter = takeoverWaiters.get(tabId);
+  if (waiter) {
+    clearTimeout(waiter.timer);
+    takeoverWaiters.delete(tabId);
+    waiter.resolve({ resumed: true });
+  }
+  await persistSessionState();
+  await syncOverlayToTab(session);
+  await syncTabGroupPrefix(session.groupId);
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(
+      JSON.stringify({
+        type: 'takeover.event',
+        tabId,
+        profileId: cachedSettings.profileId,
+        grantEpoch: session.grantEpoch,
+        event: 'resumed'
+      } satisfies WireMessage)
+    );
+  }
+  await broadcastStatus();
+}
+
 async function attachControlledTab(
   tabId: number,
-  label = 'Preparing…'
+  opts: {
+    label?: string;
+    initialMode?: TakeoverMode;
+    sessionKey?: string;
+    groupTitle?: string;
+  } = {}
 ): Promise<ControlledSession> {
   const tab = await chrome.tabs.get(tabId);
   if (tab.url) {
@@ -560,34 +849,57 @@ async function attachControlledTab(
     }
   }
 
+  const label = opts.label ?? '';
+  const initialMode = opts.initialMode ?? 'idle';
+  const sessionKey = opts.sessionKey?.trim() || 'default';
   const existing = sessions.get(tabId);
-  const groupId = await ensureTabInAntigravityGroup(tabId, tab.windowId);
+  const targetSessionKey =
+    existing && sessionKey === 'default' ? existing.sessionKey : sessionKey;
+
+  const groupInfo = await ensureTabInSessionGroup(
+    tabId,
+    tab.windowId,
+    targetSessionKey,
+    opts.groupTitle
+  );
+  const now = Date.now();
 
   if (existing) {
     existing.windowId = tab.windowId;
-    existing.groupId = groupId;
-    existing.lastDebuggerActivityAt = Date.now();
+    existing.groupId = groupInfo.groupId;
+    existing.sessionKey = targetSessionKey;
+    existing.groupTitle = groupInfo.groupTitle;
+    existing.groupColor = groupInfo.groupColor;
+    existing.lastDebuggerActivityAt = now;
+    existing.lastActivityAt = now;
     await persistSessionState();
     await syncOverlayToTab(existing);
+    await syncTabGroupPrefix(existing.groupId);
     return existing;
   }
 
   const session: ControlledSession = {
     tabId,
     windowId: tab.windowId,
-    groupId,
+    groupId: groupInfo.groupId,
+    sessionKey: targetSessionKey,
+    groupTitle: groupInfo.groupTitle,
+    groupColor: groupInfo.groupColor,
     grantEpoch: ++nextGrantEpoch,
-    mode: 'working',
-    paused: false,
+    mode: initialMode,
+    activeOps: 0,
+    overlayHidden: initialMode === 'idle' || initialMode === 'hidden',
     activity: label,
     note: null,
-    lastDebuggerActivityAt: Date.now()
+    lastDebuggerActivityAt: now,
+    lastActivityAt: now
   };
 
   sessions.set(tabId, session);
   await ensureOffscreenDocument();
   await persistSessionState();
   await syncOverlayToTab(session);
+  await syncTabGroupPrefix(session.groupId);
   await broadcastStatus();
   return session;
 }
@@ -596,7 +908,9 @@ async function detachControlledTab(
   tabId: number,
   opts: { ungroup?: boolean; disposeOverlay?: boolean } = {}
 ): Promise<void> {
+  clearIdleHideTimer(tabId);
   const session = sessions.get(tabId);
+  const prevGroupId = session?.groupId;
   if (session) {
     session.grantEpoch = ++nextGrantEpoch; // monotonically invalidate in-flight batches
     sessions.delete(tabId);
@@ -620,6 +934,10 @@ async function detachControlledTab(
     await chrome.tabs.ungroup([tabId]).catch(() => {});
   }
 
+  if (prevGroupId !== undefined && prevGroupId >= 0) {
+    await syncTabGroupPrefix(prevGroupId);
+  }
+
   await persistSessionState();
   await closeOffscreenIfUnused();
   await broadcastStatus();
@@ -634,12 +952,12 @@ async function assertTabReady(
     throw new CodedError('TAB_GRANT_REVOKED', `Tab ${tabId} is not attached to Antigravity.`);
   }
   if (expectedEpoch !== undefined && session.grantEpoch !== expectedEpoch) {
-    throw new CodedError('TAB_GRANT_REVOKED', `Tab ${tabId} grant epoch revoked.`);
+    throw new CodedError('ACTION_STOPPED', `Action on tab ${tabId} was stopped.`);
   }
-  if (session.paused || session.mode === 'paused' || session.mode === 'waiting_human') {
+  if (session.mode === 'waiting_human') {
     throw new CodedError(
-      'TAB_PAUSED',
-      `Tab ${tabId} is paused by the user. Wait for resume via browser_request_human_takeover.`
+      'WAITING_FOR_USER',
+      `Tab ${tabId} is waiting for the user to finish a manual step and click Done.`
     );
   }
 
@@ -690,34 +1008,40 @@ async function animatePointerAndRun<T>(
 ): Promise<T> {
   const epoch = session.grantEpoch;
   session.mode = 'working';
+  session.overlayHidden = false;
   session.activity = label;
   await syncOverlayToTab(session);
-  await sendPointerToTab(session.tabId, { kind: 'move', x: point.x, y: point.y, tag });
+  const moveMs = await sendPointerToTab(session.tabId, {
+    kind: 'move',
+    x: point.x,
+    y: point.y,
+    tag
+  });
 
-  await new Promise((r) => setTimeout(r, 230));
+  if (moveMs > 0) {
+    await new Promise((r) => setTimeout(r, Math.min(moveMs, 400)));
+  }
   await assertTabReady(session.tabId, epoch);
 
-  await setAgentBusyOnTab(session.tabId, true);
-  try {
-    if (clickAnim) {
-      await sendPointerToTab(session.tabId, { kind: 'down', x: point.x, y: point.y, tag });
-    }
-    const result = await fn();
-    if (clickAnim) {
-      await new Promise((r) => setTimeout(r, 70));
-      await sendPointerToTab(session.tabId, { kind: 'up', x: point.x, y: point.y, tag });
-    }
-    session.lastDebuggerActivityAt = Date.now();
-    return result;
-  } finally {
-    await setAgentBusyOnTab(session.tabId, false);
+  if (clickAnim) {
+    await sendPointerToTab(session.tabId, { kind: 'down', x: point.x, y: point.y, tag });
   }
+  const result = await fn();
+  if (clickAnim) {
+    await new Promise((r) => setTimeout(r, 70));
+    await sendPointerToTab(session.tabId, { kind: 'up', x: point.x, y: point.y, tag });
+  }
+  const now = Date.now();
+  session.lastDebuggerActivityAt = now;
+  session.lastActivityAt = now;
+  return result;
 }
 
 async function executeTabAction(
   command: string,
   args: Record<string, unknown>,
-  expectedEpoch?: number
+  expectedEpoch?: number,
+  sessionMeta?: { sessionKey?: string; groupTitle?: string }
 ): Promise<unknown> {
   const tabId = Number(args.tabId);
   if (!Number.isInteger(tabId) || tabId <= 0) {
@@ -726,14 +1050,20 @@ async function executeTabAction(
 
   switch (command) {
     case 'attach_tab': {
-      const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'Tab attached';
-      const session = await attachControlledTab(tabId, label);
+      const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : '';
+      const session = await attachControlledTab(tabId, {
+        label,
+        initialMode: 'idle',
+        sessionKey: sessionMeta?.sessionKey,
+        groupTitle: sessionMeta?.groupTitle
+      });
       await attachDebugger(tabId);
       const tab = await chrome.tabs.get(tabId);
       return {
         attached: true,
         tabId,
         groupId: session.groupId,
+        groupTitle: session.groupTitle,
         grantEpoch: session.grantEpoch,
         url: scrubSensitiveUrl(tab.url || ''),
         title: tab.title || ''
@@ -757,60 +1087,81 @@ async function executeTabAction(
       if (!check.allowed) {
         throw new CodedError('URL_BLOCKED', check.reason || 'URL blocked.');
       }
-      const session = await attachControlledTab(tabId, `Opening ${new URL(url).hostname}…`);
-      await assertTabReady(tabId, expectedEpoch ?? session.grantEpoch);
-      await chrome.tabs.update(tabId, { url });
-      await waitForTabLoadComplete(tabId);
-      await syncOverlayToTab(session);
-      const tab = await chrome.tabs.get(tabId);
-      return {
-        tabId,
-        url: scrubSensitiveUrl(tab.url || url),
-        title: tab.title || ''
-      };
+      const host = new URL(url).hostname;
+      const label = `Opening ${host}…`;
+      const session = await attachControlledTab(tabId, {
+        label,
+        initialMode: 'working',
+        sessionKey: sessionMeta?.sessionKey,
+        groupTitle: sessionMeta?.groupTitle
+      });
+      const epoch = expectedEpoch ?? session.grantEpoch;
+      await assertTabReady(tabId, epoch);
+      return withWorkingState(session, async () => {
+        session.activity = label;
+        await syncOverlayToTab(session);
+        await chrome.tabs.update(tabId, { url });
+        await waitForTabLoadComplete(tabId);
+        await assertTabReady(tabId, epoch);
+        const tab = await chrome.tabs.get(tabId);
+        return {
+          tabId,
+          url: scrubSensitiveUrl(tab.url || url),
+          title: tab.title || ''
+        };
+      });
     }
 
     case 'history': {
       const session = await assertTabReady(tabId, expectedEpoch);
       const action = String(args.action || 'reload');
-      session.activity =
-        action === 'back' ? 'Going back…' : action === 'forward' ? 'Going forward…' : 'Reloading page…';
-      await syncOverlayToTab(session);
-      if (action === 'back') await chrome.tabs.goBack(tabId);
-      else if (action === 'forward') await chrome.tabs.goForward(tabId);
-      else await chrome.tabs.reload(tabId);
-      await waitForTabLoadComplete(tabId);
-      await syncOverlayToTab(session);
-      const tab = await chrome.tabs.get(tabId);
-      return { tabId, action, url: scrubSensitiveUrl(tab.url || ''), title: tab.title || '' };
+      return withWorkingState(session, async () => {
+        session.activity =
+          action === 'back' ? 'Going back…' : action === 'forward' ? 'Going forward…' : 'Reloading page…';
+        await syncOverlayToTab(session);
+        if (action === 'back') await chrome.tabs.goBack(tabId);
+        else if (action === 'forward') await chrome.tabs.goForward(tabId);
+        else await chrome.tabs.reload(tabId);
+        await waitForTabLoadComplete(tabId);
+        await assertTabReady(tabId, expectedEpoch);
+        const tab = await chrome.tabs.get(tabId);
+        return { tabId, action, url: scrubSensitiveUrl(tab.url || ''), title: tab.title || '' };
+      });
     }
 
     case 'snapshot': {
       const session = await assertTabReady(tabId, expectedEpoch);
-      session.activity = 'Reading page structure…';
-      await syncOverlayToTab(session);
-      return captureSnapshot(tabId, {
-        interactiveOnly: Boolean(args.interactiveOnly),
-        selector: typeof args.selector === 'string' ? args.selector : undefined,
-        maxNodes: typeof args.maxNodes === 'number' ? args.maxNodes : undefined
+      return withWorkingState(session, async () => {
+        session.activity = 'Reading page structure…';
+        await syncOverlayToTab(session);
+        return captureSnapshot(tabId, {
+          interactiveOnly: Boolean(args.interactiveOnly),
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+          maxNodes: typeof args.maxNodes === 'number' ? args.maxNodes : undefined
+        });
       });
     }
 
     case 'screenshot': {
       const session = await assertTabReady(tabId, expectedEpoch);
-      session.activity = 'Capturing screenshot…';
-      await syncOverlayToTab(session);
-      const shot = await captureScreenshot(
-        tabId,
-        args.format === 'jpeg' ? 'jpeg' : 'png',
-        typeof args.quality === 'number' ? args.quality : undefined
-      );
-      const tab = await chrome.tabs.get(tabId);
-      return {
-        ...shot,
-        tabId,
-        url: scrubSensitiveUrl(tab.url || '')
-      };
+      return withWorkingState(session, async () => {
+        await setOverlayCaptureHidden(tabId, true);
+        try {
+          const shot = await captureScreenshot(
+            tabId,
+            args.format === 'jpeg' ? 'jpeg' : 'png',
+            typeof args.quality === 'number' ? args.quality : undefined
+          );
+          const tab = await chrome.tabs.get(tabId);
+          return {
+            ...shot,
+            tabId,
+            url: scrubSensitiveUrl(tab.url || '')
+          };
+        } finally {
+          await setOverlayCaptureHidden(tabId, false);
+        }
+      });
     }
 
     case 'click': {
@@ -826,10 +1177,26 @@ async function executeTabAction(
         args.button === 'right' || args.button === 'middle' ? args.button : 'left';
       const clickCount = typeof args.clickCount === 'number' ? args.clickCount : 1;
 
-      await animatePointerAndRun(session, label, point, 'Click', true, async () => {
-        await dispatchClick(tabId, point.x, point.y, button, clickCount);
+      return withWorkingState(session, async () => {
+        await animatePointerAndRun(session, label, point, 'Click', true, async () => {
+          await dispatchClick(tabId, point.x, point.y, button, clickCount);
+        });
+        const tab = await chrome.tabs.get(tabId);
+        const tabActive = Boolean(tab.active);
+        return {
+          clicked: true,
+          tabId,
+          tabActive,
+          x: Math.round(point.x),
+          y: Math.round(point.y),
+          ...(tabActive
+            ? {}
+            : {
+                warning:
+                  'TAB_NOT_ACTIVE: Tab is in the background; mouse clicks may not trigger page handlers until focused.'
+              })
+        };
       });
-      return { clicked: true, tabId, x: Math.round(point.x), y: Math.round(point.y) };
     }
 
     case 'hover': {
@@ -840,10 +1207,111 @@ async function executeTabAction(
         x: typeof args.x === 'number' ? args.x : undefined,
         y: typeof args.y === 'number' ? args.y : undefined
       });
-      await animatePointerAndRun(session, 'Hovering…', point, 'Hover', false, async () => {
-        await dispatchHover(tabId, point.x, point.y);
+      return withWorkingState(session, async () => {
+        await animatePointerAndRun(session, 'Hovering…', point, 'Hover', false, async () => {
+          await dispatchHover(tabId, point.x, point.y);
+        });
+        return { hovered: true, tabId, x: Math.round(point.x), y: Math.round(point.y) };
       });
-      return { hovered: true, tabId, x: Math.round(point.x), y: Math.round(point.y) };
+    }
+
+    case 'drag': {
+      const session = await assertTabReady(tabId, expectedEpoch);
+      const fromPt = await resolveTarget(tabId, {
+        ref: typeof args.fromRef === 'string' ? args.fromRef : undefined,
+        selector: typeof args.fromSelector === 'string' ? args.fromSelector : undefined,
+        x: typeof args.fromX === 'number' ? args.fromX : undefined,
+        y: typeof args.fromY === 'number' ? args.fromY : undefined
+      });
+      const toPt = await resolveTarget(tabId, {
+        ref: typeof args.toRef === 'string' ? args.toRef : undefined,
+        selector: typeof args.toSelector === 'string' ? args.toSelector : undefined,
+        x: typeof args.toX === 'number' ? args.toX : undefined,
+        y: typeof args.toY === 'number' ? args.toY : undefined
+      });
+      const steps = typeof args.steps === 'number' ? args.steps : 12;
+      const epoch = expectedEpoch ?? session.grantEpoch;
+
+      return withWorkingState(session, async () => {
+        session.activity = 'Dragging element…';
+        await syncOverlayToTab(session);
+        const moveMs = await sendPointerToTab(tabId, {
+          kind: 'move',
+          x: fromPt.x,
+          y: fromPt.y,
+          tag: 'Drag'
+        });
+        if (moveMs > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(moveMs, 400)));
+        }
+        await assertTabReady(tabId, epoch);
+        await sendPointerToTab(tabId, { kind: 'down', x: fromPt.x, y: fromPt.y, tag: 'Drag' });
+        await Promise.all([
+          dispatchDrag(tabId, fromPt, toPt, steps),
+          sendPointerToTab(tabId, { kind: 'move', x: toPt.x, y: toPt.y, tag: 'Drop' })
+        ]);
+        await sendPointerToTab(tabId, { kind: 'up', x: toPt.x, y: toPt.y, tag: 'Drop' });
+        const now = Date.now();
+        session.lastDebuggerActivityAt = now;
+        session.lastActivityAt = now;
+        return {
+          dragged: true,
+          tabId,
+          from: { x: Math.round(fromPt.x), y: Math.round(fromPt.y) },
+          to: { x: Math.round(toPt.x), y: Math.round(toPt.y) }
+        };
+      });
+    }
+
+    case 'resize_window': {
+      const session = await assertTabReady(tabId, expectedEpoch);
+      const preset =
+        args.preset === 'mobile' || args.preset === 'tablet' || args.preset === 'desktop'
+          ? (args.preset as WindowSizePreset)
+          : undefined;
+      let dims: { width: number; height: number };
+      try {
+        dims = resolveWindowSize({
+          width: typeof args.width === 'number' ? args.width : undefined,
+          height: typeof args.height === 'number' ? args.height : undefined,
+          preset
+        });
+      } catch (err) {
+        throw new CodedError(
+          'INVALID_ARGS',
+          err instanceof Error ? err.message : 'Invalid window dimensions.'
+        );
+      }
+      return withWorkingState(session, async () => {
+        session.activity = `Resizing window to ${dims.width}×${dims.height}…`;
+        await syncOverlayToTab(session);
+        const tab = await chrome.tabs.get(tabId);
+        const updated = await chrome.windows.update(tab.windowId, {
+          state: 'normal',
+          width: dims.width,
+          height: dims.height
+        });
+        return {
+          resized: true,
+          tabId,
+          windowId: tab.windowId,
+          width: updated.width ?? dims.width,
+          height: updated.height ?? dims.height
+        };
+      });
+    }
+
+    case 'get_page_text': {
+      const session = await assertTabReady(tabId, expectedEpoch);
+      return withWorkingState(session, async () => {
+        session.activity = 'Reading page text…';
+        await syncOverlayToTab(session);
+        const res = await extractPageText(tabId, {
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+          maxChars: typeof args.maxChars === 'number' ? args.maxChars : undefined
+        });
+        return { tabId, ...res };
+      });
     }
 
     case 'type': {
@@ -873,34 +1341,38 @@ async function executeTabAction(
           mode
         });
 
-      const res = point
-        ? await animatePointerAndRun(session, 'Typing text…', point, 'Type', true, async () => {
+      return withWorkingState(session, async () => {
+        let res;
+        if (point) {
+          res = await animatePointerAndRun(session, 'Typing text…', point, 'Type', true, async () => {
             await dispatchClick(tabId, point!.x, point!.y, 'left', 1);
             return runType();
-          })
-        : await runType();
+          });
+        } else {
+          session.activity = 'Typing text…';
+          await syncOverlayToTab(session);
+          res = await runType();
+        }
 
-      return {
-        typed: res.typed,
-        modeUsed: res.modeUsed,
-        redacted: res.redacted,
-        tabId
-      };
+        return {
+          typed: res.typed,
+          modeUsed: res.modeUsed,
+          redacted: res.redacted,
+          tabId
+        };
+      });
     }
 
     case 'press_key': {
       const session = await assertTabReady(tabId, expectedEpoch);
       const key = String(args.key || '');
       const modifiers = Array.isArray(args.modifiers) ? args.modifiers.map(String) : [];
-      session.activity = `Pressing ${key}`;
-      await syncOverlayToTab(session);
-      await setAgentBusyOnTab(tabId, true);
-      try {
+      return withWorkingState(session, async () => {
+        session.activity = `Pressing ${key}`;
+        await syncOverlayToTab(session);
         await dispatchKey(tabId, key, modifiers);
-      } finally {
-        await setAgentBusyOnTab(tabId, false);
-      }
-      return { pressed: true, tabId, key };
+        return { pressed: true, tabId, key };
+      });
     }
 
     case 'scroll': {
@@ -918,13 +1390,15 @@ async function executeTabAction(
         });
         point = { x: resolved.x, y: resolved.y };
       }
-      session.activity = `Scrolling ${dir}…`;
-      await syncOverlayToTab(session);
-      if (point) {
-        await sendPointerToTab(tabId, { kind: 'move', x: point.x, y: point.y, tag: 'Scroll' });
-      }
-      await dispatchScroll(tabId, dir, amount, point);
-      return { scrolled: true, tabId, direction: dir, amount };
+      return withWorkingState(session, async () => {
+        session.activity = `Scrolling ${dir}…`;
+        await syncOverlayToTab(session);
+        if (point) {
+          await sendPointerToTab(tabId, { kind: 'move', x: point.x, y: point.y, tag: 'Scroll' });
+        }
+        await dispatchScroll(tabId, dir, amount, point);
+        return { scrolled: true, tabId, direction: dir, amount };
+      });
     }
 
     case 'select_option': {
@@ -936,20 +1410,22 @@ async function executeTabAction(
       if (resolved.backendNodeId === undefined) {
         throw new CodedError('INVALID_TARGET', 'select_option requires ref or selector.');
       }
-      const res = await animatePointerAndRun(
-        session,
-        'Selecting option…',
-        resolved,
-        'Select',
-        false,
-        () =>
-          selectOption(tabId, {
-            backendNodeId: resolved.backendNodeId!,
-            value: typeof args.value === 'string' ? args.value : undefined,
-            label: typeof args.label === 'string' ? args.label : undefined
-          })
-      );
-      return { tabId, ...res };
+      return withWorkingState(session, async () => {
+        const res = await animatePointerAndRun(
+          session,
+          'Selecting option…',
+          resolved,
+          'Select',
+          false,
+          () =>
+            selectOption(tabId, {
+              backendNodeId: resolved.backendNodeId!,
+              value: typeof args.value === 'string' ? args.value : undefined,
+              label: typeof args.label === 'string' ? args.label : undefined
+            })
+        );
+        return { tabId, ...res };
+      });
     }
 
     case 'upload_file': {
@@ -960,14 +1436,16 @@ async function executeTabAction(
         const resolved = await resolveTarget(tabId, { ref: args.ref });
         backendNodeId = resolved.backendNodeId;
       }
-      session.activity = `Uploading ${files.length} file(s)…`;
-      await syncOverlayToTab(session);
-      const res = await setFileInputFiles(tabId, files, {
-        backendNodeId,
-        selector: typeof args.selector === 'string' ? args.selector : undefined,
-        index: typeof args.index === 'number' ? args.index : undefined
+      return withWorkingState(session, async () => {
+        session.activity = `Uploading ${files.length} file(s)…`;
+        await syncOverlayToTab(session);
+        const res = await setFileInputFiles(tabId, files, {
+          backendNodeId,
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+          index: typeof args.index === 'number' ? args.index : undefined
+        });
+        return { tabId, ...res };
       });
-      return { tabId, ...res };
     }
 
     case 'diagnostics': {
@@ -985,10 +1463,12 @@ async function executeTabAction(
           'JavaScript evaluation is disabled. Enable "Allow JS Evaluate" in the Antigravity in Chrome Side Panel first.'
         );
       }
-      session.activity = 'Evaluating script…';
-      await syncOverlayToTab(session);
-      const value = await evaluateExpression(tabId, String(args.expression || 'null'));
-      return { tabId, value };
+      return withWorkingState(session, async () => {
+        session.activity = 'Evaluating script…';
+        await syncOverlayToTab(session);
+        const value = await evaluateExpression(tabId, String(args.expression || 'null'));
+        return { tabId, value };
+      });
     }
 
     default:
@@ -1016,83 +1496,156 @@ async function runBatchPipeline(
     error?: string;
   }> = [];
 
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i];
-    const current = await assertTabReady(tabId, pinnedEpoch);
+  return withWorkingState(initialSession, async () => {
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      const current = await assertTabReady(tabId, pinnedEpoch);
+
+      try {
+        let stepResult: unknown;
+        if (step.action === 'wait') {
+          current.activity = step.text
+            ? `Waiting for "${step.text}"…`
+            : step.selector
+              ? `Waiting for ${step.selector}…`
+              : 'Waiting…';
+          await syncOverlayToTab(current);
+          stepResult = await waitForCondition(
+            tabId,
+            {
+              ms: step.ms,
+              text: step.text,
+              selector: step.selector,
+              timeoutMs: step.timeoutMs
+            },
+            () => {
+              const live = sessions.get(tabId);
+              return !live || live.grantEpoch !== pinnedEpoch;
+            }
+          );
+        } else {
+          const { action, ...rest } = step;
+          stepResult = await executeTabAction(action, { tabId, ...rest }, pinnedEpoch);
+        }
+
+        results.push({ stepIndex: i, action: step.action, ok: true, result: stepResult });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const code = err instanceof CodedError ? err.code : 'STEP_ERROR';
+        if (
+          code === 'ACTION_STOPPED' ||
+          code === 'WAITING_FOR_USER' ||
+          code === 'TAB_GRANT_REVOKED' ||
+          code === 'URL_BLOCKED'
+        ) {
+          throw err;
+        }
+        results.push({ stepIndex: i, action: step.action, ok: false, error: msg });
+        if (stopOnError) {
+          return {
+            tabId,
+            completedSteps: i,
+            totalSteps: steps.length,
+            results
+          };
+        }
+      }
+    }
+
+    return {
+      tabId,
+      completedSteps: steps.length,
+      totalSteps: steps.length,
+      results
+    };
+  });
+}
+
+async function findReusableTabForOpen(
+  targetUrl: string,
+  sessionKey: string
+): Promise<ControlledSession | null> {
+  let targetOrigin = '';
+  let targetPath = '';
+  try {
+    const parsed = new URL(targetUrl);
+    targetOrigin = parsed.origin;
+    targetPath = `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+
+  const candidates: Array<{ score: number; session: ControlledSession }> = [];
+  for (const s of sessions.values()) {
+    if (s.activeOps > 0 || s.mode === 'waiting_human') continue;
+    if (s.sessionKey !== sessionKey && !(sessionKey === 'default' && !s.sessionKey)) continue;
+
+    const tab = await chrome.tabs.get(s.tabId).catch(() => null);
+    if (!tab || tab.id === undefined) continue;
+    const rawUrl = tab.url || '';
+
+    if (!rawUrl || rawUrl === 'about:blank' || rawUrl.startsWith('chrome://newtab')) {
+      candidates.push({ score: 3, session: s });
+      continue;
+    }
 
     try {
-      let stepResult: unknown;
-      if (step.action === 'wait') {
-        current.activity = step.text
-          ? `Waiting for "${step.text}"…`
-          : step.selector
-            ? `Waiting for ${step.selector}…`
-            : 'Waiting…';
-        await syncOverlayToTab(current);
-        stepResult = await waitForCondition(
-          tabId,
-          {
-            ms: step.ms,
-            text: step.text,
-            selector: step.selector,
-            timeoutMs: step.timeoutMs
-          },
-          () => {
-            const live = sessions.get(tabId);
-            return !live || live.paused || live.grantEpoch !== pinnedEpoch;
-          }
-        );
-      } else {
-        const { action, ...rest } = step;
-        stepResult = await executeTabAction(action, { tabId, ...rest }, pinnedEpoch);
+      const current = new URL(rawUrl);
+      if (`${current.origin}${current.pathname}` === targetPath) {
+        candidates.push({ score: 2, session: s });
+      } else if (current.origin === targetOrigin) {
+        candidates.push({ score: 1, session: s });
       }
-
-      results.push({ stepIndex: i, action: step.action, ok: true, result: stepResult });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const code = err instanceof CodedError ? err.code : 'STEP_ERROR';
-      if (code === 'TAB_PAUSED' || code === 'TAB_GRANT_REVOKED' || code === 'URL_BLOCKED') {
-        throw err;
-      }
-      results.push({ stepIndex: i, action: step.action, ok: false, error: msg });
-      if (stopOnError) {
-        return {
-          tabId,
-          completedSteps: i,
-          totalSteps: steps.length,
-          results
-        };
-      }
+    } catch {
+      // ignore non-standard URLs
     }
   }
 
-  return {
-    tabId,
-    completedSteps: steps.length,
-    totalSteps: steps.length,
-    results
-  };
+  candidates.sort((a, b) => b.score - a.score || b.session.lastActivityAt - a.session.lastActivityAt);
+  return candidates[0]?.session ?? null;
 }
 
 async function executeBridgeCommand(req: BrowserCommandRequest): Promise<unknown> {
   await ensureInitialized();
   const { command, args } = req;
+  const sessionKey =
+    typeof args.sessionId === 'string' && args.sessionId.trim()
+      ? args.sessionId.trim()
+      : typeof req.sessionId === 'string' && req.sessionId.trim()
+        ? req.sessionId.trim()
+        : 'default';
+  const requestedGroupTitle =
+    typeof args.groupTitle === 'string' && args.groupTitle.trim()
+      ? args.groupTitle.trim()
+      : typeof req.groupTitle === 'string' && req.groupTitle.trim()
+        ? req.groupTitle.trim()
+        : undefined;
 
   if (command === 'list_tabs') {
-    const tabs = await chrome.tabs.query({});
+    const [tabs, allGroups] = await Promise.all([
+      chrome.tabs.query({}),
+      chrome.tabGroups.query({}).catch(() => [] as chrome.tabGroups.TabGroup[])
+    ]);
+    const chromeGroupMap = new Map(allGroups.map((g) => [g.id, g]));
     const summary: BrowserSummaryTab[] = tabs
       .filter((t): t is chrome.tabs.Tab & { id: number; windowId: number } => t.id !== undefined)
-      .map((t) => ({
-        tabId: t.id,
-        windowId: t.windowId,
-        title: t.title || '',
-        url: scrubSensitiveUrl(t.url || ''),
-        active: Boolean(t.active),
-        groupId: t.groupId ?? -1,
-        controlled: sessions.has(t.id),
-        profileId: cachedSettings.profileId,
-        profileName: cachedSettings.profileName
-      }));
+      .map((t) => {
+        const controlled = sessions.get(t.id);
+        const cg = t.groupId !== undefined && t.groupId >= 0 ? chromeGroupMap.get(t.groupId) : undefined;
+        return {
+          tabId: t.id,
+          windowId: t.windowId,
+          title: t.title || '',
+          url: scrubSensitiveUrl(t.url || ''),
+          active: Boolean(t.active),
+          groupId: t.groupId ?? -1,
+          groupTitle: controlled?.groupTitle ?? (cg?.title ? sanitizeGroupTitle(cg.title) : undefined),
+          groupColor: controlled?.groupColor ?? (cg?.color as TabGroupColor | undefined),
+          controlled: Boolean(controlled),
+          profileId: cachedSettings.profileId,
+          profileName: cachedSettings.profileName
+        };
+      });
     return { tabs: summary };
   }
 
@@ -1104,29 +1657,66 @@ async function executeBridgeCommand(req: BrowserCommandRequest): Promise<unknown
     }
 
     const active = args.active !== false;
+    const forceNewTab = args.newTab === true;
     const label =
       typeof args.label === 'string' && args.label.trim()
         ? args.label.trim()
         : `Opening ${new URL(url).hostname}…`;
+
+    const reusable = forceNewTab ? null : await findReusableTabForOpen(url, sessionKey);
+    if (reusable) {
+      const session = await attachControlledTab(reusable.tabId, {
+        label,
+        initialMode: 'working',
+        sessionKey,
+        groupTitle: requestedGroupTitle
+      });
+      await withWorkingState(session, async () => {
+        session.activity = label;
+        await syncOverlayToTab(session);
+        await chrome.tabs.update(session.tabId, { url, active });
+        await waitForTabLoadComplete(session.tabId);
+        await attachDebugger(session.tabId);
+      });
+      const updated = await chrome.tabs.get(session.tabId);
+      return {
+        tabId: session.tabId,
+        windowId: updated.windowId,
+        groupId: session.groupId,
+        groupTitle: session.groupTitle,
+        grantEpoch: session.grantEpoch,
+        url: scrubSensitiveUrl(updated.url || url),
+        title: updated.title || '',
+        reused: true
+      };
+    }
 
     const tab = await chrome.tabs.create({ url, active });
     if (tab.id === undefined) {
       throw new CodedError('TAB_CREATE_FAILED', 'Chrome failed to create tab.');
     }
 
-    const session = await attachControlledTab(tab.id, label);
-    await waitForTabLoadComplete(tab.id);
-    await attachDebugger(tab.id);
-    await syncOverlayToTab(session);
+    const session = await attachControlledTab(tab.id, {
+      label,
+      initialMode: 'working',
+      sessionKey,
+      groupTitle: requestedGroupTitle
+    });
+    await withWorkingState(session, async () => {
+      await waitForTabLoadComplete(tab.id!);
+      await attachDebugger(tab.id!);
+    });
 
     const updated = await chrome.tabs.get(tab.id);
     return {
       tabId: tab.id,
       windowId: updated.windowId,
       groupId: session.groupId,
+      groupTitle: session.groupTitle,
       grantEpoch: session.grantEpoch,
       url: scrubSensitiveUrl(updated.url || url),
-      title: updated.title || ''
+      title: updated.title || '',
+      reused: false
     };
   }
 
@@ -1142,15 +1732,25 @@ async function executeBridgeCommand(req: BrowserCommandRequest): Promise<unknown
     const reason = String(args.reason || 'Human action required on this page');
     const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 300_000;
 
-    const session = await attachControlledTab(tabId, reason);
+    clearIdleHideTimer(tabId);
+    const session = await attachControlledTab(tabId, {
+      label: reason,
+      initialMode: 'waiting_human',
+      sessionKey,
+      groupTitle: requestedGroupTitle
+    });
     session.mode = 'waiting_human';
-    session.paused = true;
+    session.activeOps = 0;
+    session.overlayHidden = false;
     session.note = reason;
+    session.activity = reason;
+    session.lastActivityAt = Date.now();
     await detachDebugger(tabId); // Remove debug bar while user handles login/2FA/CAPTCHA
     await chrome.tabs.update(tabId, { active: true }).catch(() => {});
     await chrome.windows.update(session.windowId, { focused: true }).catch(() => {});
     await persistSessionState();
     await syncOverlayToTab(session);
+    await syncTabGroupPrefix(session.groupId);
     await broadcastStatus();
 
     const existing = takeoverWaiters.get(tabId);
@@ -1163,6 +1763,17 @@ async function executeBridgeCommand(req: BrowserCommandRequest): Promise<unknown
     const result = await new Promise<{ resumed: boolean }>((resolve, reject) => {
       const timer = setTimeout(() => {
         takeoverWaiters.delete(tabId);
+        const live = sessions.get(tabId);
+        if (live && live.mode === 'waiting_human') {
+          live.mode = 'idle';
+          live.overlayHidden = true;
+          live.note = null;
+          live.activity = '';
+          void persistSessionState();
+          void syncOverlayToTab(live);
+          void syncTabGroupPrefix(live.groupId);
+          void broadcastStatus();
+        }
         reject(new CodedError('TAKEOVER_TIMEOUT', `Timed out waiting for user (${timeoutMs}ms).`));
       }, timeoutMs);
       takeoverWaiters.set(tabId, { resolve, reject, timer });
@@ -1170,12 +1781,13 @@ async function executeBridgeCommand(req: BrowserCommandRequest): Promise<unknown
 
     const refreshed = sessions.get(tabId);
     if (refreshed) {
-      refreshed.mode = 'working';
-      refreshed.paused = false;
+      refreshed.mode = 'idle';
+      refreshed.overlayHidden = true;
       refreshed.note = null;
-      refreshed.activity = 'Control resumed';
+      refreshed.activity = '';
       await persistSessionState();
       await syncOverlayToTab(refreshed);
+      await syncTabGroupPrefix(refreshed.groupId);
       await broadcastStatus();
     }
 
@@ -1185,29 +1797,50 @@ async function executeBridgeCommand(req: BrowserCommandRequest): Promise<unknown
   if (command === 'finish_task') {
     const summary = String(args.summary || 'Task complete');
     const detach = Boolean(args.detach);
-    const targetIds =
-      typeof args.tabId === 'number' ? [args.tabId] : Array.from(sessions.keys());
+    const closeTabs = Boolean(args.closeTabs);
+    let targetIds: number[];
+    if (typeof args.tabId === 'number') {
+      targetIds = [args.tabId];
+    } else if (sessionKey !== 'default') {
+      const sessionTabs = Array.from(sessions.values())
+        .filter((s) => s.sessionKey === sessionKey)
+        .map((s) => s.tabId);
+      targetIds = sessionTabs.length > 0 ? sessionTabs : Array.from(sessions.keys());
+    } else {
+      targetIds = Array.from(sessions.keys());
+    }
 
     for (const tid of targetIds) {
-      if (detach) {
+      clearIdleHideTimer(tid);
+      if (closeTabs) {
+        await detachControlledTab(tid, { ungroup: false, disposeOverlay: false });
+        await chrome.tabs.remove(tid).catch(() => {});
+      } else if (detach) {
         await detachControlledTab(tid, { ungroup: true, disposeOverlay: true });
       } else {
         const session = sessions.get(tid);
         if (!session) continue;
         session.mode = 'finished';
-        session.paused = false;
+        session.activeOps = 0;
+        session.overlayHidden = false;
         session.note = null;
         session.activity = summary;
+        session.lastActivityAt = Date.now();
         await detachDebugger(tid);
         await persistSessionState();
         await syncOverlayToTab(session);
+        await syncTabGroupPrefix(session.groupId);
+        scheduleIdleHide(tid, FINISHED_LINGER_MS);
       }
     }
     await broadcastStatus();
-    return { finished: true, tabIds: targetIds, summary, detached: detach };
+    return { finished: true, tabIds: targetIds, summary, detached: detach, closed: closeTabs };
   }
 
-  return executeTabAction(command, args, req.grantEpoch);
+  return executeTabAction(command, args, req.grantEpoch, {
+    sessionKey,
+    groupTitle: requestedGroupTitle
+  });
 }
 
 async function handleBridgeCommand(socket: WebSocket, req: BrowserCommandRequest): Promise<void> {
@@ -1259,7 +1892,7 @@ async function toggleShareActiveTab(tabId?: number): Promise<{ shared: boolean; 
     return { shared: false, tabId: targetTab.id };
   }
 
-  await attachControlledTab(targetTab.id, 'Connecting to Antigravity…');
+  await attachControlledTab(targetTab.id, { label: '', initialMode: 'idle' });
   await connectBridge();
   return { shared: true, tabId: targetTab.id };
 }
@@ -1300,17 +1933,47 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
     const idleLimitMs = cachedSettings.idleDetachSec * 1000;
     const now = Date.now();
-    for (const session of sessions.values()) {
+    for (const session of Array.from(sessions.values())) {
       if (isDebuggerAttached(session.tabId) && now - session.lastDebuggerActivityAt > idleLimitMs) {
         await detachDebugger(session.tabId);
+      }
+      if (
+        session.activeOps === 0 &&
+        session.mode !== 'waiting_human' &&
+        now - session.lastActivityAt > IDLE_SESSION_DETACH_MS
+      ) {
+        addLocalLog('info', `Tab ${session.tabId} idle for 30m; auto-detached`, session.tabId);
+        await detachControlledTab(session.tabId, { ungroup: true, disposeOverlay: true });
       }
     }
   })();
 });
 
 chrome.commands.onCommand.addListener((command) => {
-  if (command !== 'toggle-share-tab') return;
-  void toggleShareActiveTab().catch(() => {});
+  if (command === 'toggle-share-tab') {
+    void toggleShareActiveTab().catch(() => {});
+    return;
+  }
+  if (command === 'stop-automation') {
+    void (async () => {
+      await ensureInitialized();
+      const workingTabs = Array.from(sessions.values()).filter(
+        (s) => s.mode === 'working' || s.activeOps > 0
+      );
+      if (workingTabs.length > 0) {
+        for (const s of workingTabs) {
+          await stopTabExecution(s.tabId);
+        }
+        addLocalLog('info', 'Stopped active automation via shortcut');
+        return;
+      }
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (active?.id && sessions.has(active.id)) {
+        await stopTabExecution(active.id);
+        addLocalLog('info', 'Stopped active automation via shortcut', active.id);
+      }
+    })();
+  }
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
@@ -1355,13 +2018,29 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       if (tab.url) {
         const check = prescreenUrl(tab.url, cachedSettings.blocklist);
         if (!check.allowed) {
-          session.paused = true;
-          session.mode = 'paused';
+          clearIdleHideTimer(tabId);
+          session.grantEpoch = ++nextGrantEpoch;
+          session.activeOps = 0;
+          session.mode = 'idle';
+          session.overlayHidden = true;
+          session.activity = 'Protected page';
           session.note = check.reason || 'Blocked URL';
           await detachDebugger(tabId);
+          await persistSessionState();
+          await syncOverlayToTab(session);
+          await syncTabGroupPrefix(session.groupId);
+        } else if (session.mode === 'idle' && session.note) {
+          session.note = null;
+          session.activity = '';
+          await persistSessionState();
         }
       }
-      await syncOverlayToTab(session);
+      if (
+        !session.overlayHidden &&
+        (session.mode === 'working' || session.mode === 'waiting_human' || session.mode === 'finished')
+      ) {
+        await syncOverlayToTab(session);
+      }
       await broadcastStatus();
     }
   })();
@@ -1391,16 +2070,8 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   const tabId = source.tabId;
   handleDebuggerDetached(tabId);
 
-  if (reason === 'canceled_by_user') {
-    const session = sessions.get(tabId);
-    if (session) {
-      session.paused = true;
-      session.mode = 'paused';
-      session.note = 'Paused via Chrome debug banner — click Done to resume';
-      void persistSessionState();
-      void syncOverlayToTab(session);
-      void broadcastStatus();
-    }
+  if (reason === 'canceled_by_user' && sessions.has(tabId)) {
+    void stopTabExecution(tabId);
   }
 });
 
@@ -1423,6 +2094,24 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return false;
   }
 
+  if (msg.type === 'overlay.setPosition') {
+    const pos: IndicatorPosition | null =
+      msg.position === 'bottom' ? 'bottom' : msg.position === 'top' ? 'top' : null;
+    if (!pos) return false;
+    void (async () => {
+      await ensureInitialized();
+      cachedSettings = { ...cachedSettings, indicatorPosition: pos };
+      await chrome.storage.local.set({ indicatorPosition: pos });
+      for (const s of sessions.values()) {
+        if (!s.overlayHidden && s.mode !== 'idle' && s.mode !== 'hidden') {
+          await syncOverlayToTab(s);
+        }
+      }
+      await broadcastStatus();
+    })();
+    return false;
+  }
+
   if (msg.type === 'overlay.event') {
     const tabId = sender.tab?.id;
     const event = msg.event;
@@ -1433,48 +2122,10 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
       const session = sessions.get(tabId);
       if (!session) return;
 
-      if (event === 'paused') {
-        session.paused = true;
-        session.mode = 'paused';
-        session.grantEpoch = ++nextGrantEpoch; // Abort any running batch immediately
-        await detachDebugger(tabId);
-        await persistSessionState();
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'takeover.event',
-              tabId,
-              profileId: cachedSettings.profileId,
-              grantEpoch: session.grantEpoch,
-              event: 'paused'
-            } satisfies WireMessage)
-          );
-        }
-        await broadcastStatus();
+      if (event === 'stopped') {
+        await stopTabExecution(tabId);
       } else if (event === 'resumed') {
-        session.paused = false;
-        session.mode = 'working';
-        session.note = null;
-        session.activity = 'Control resumed';
-        await persistSessionState();
-        const waiter = takeoverWaiters.get(tabId);
-        if (waiter) {
-          clearTimeout(waiter.timer);
-          takeoverWaiters.delete(tabId);
-          waiter.resolve({ resumed: true });
-        }
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'takeover.event',
-              tabId,
-              profileId: cachedSettings.profileId,
-              grantEpoch: session.grantEpoch,
-              event: 'resumed'
-            } satisfies WireMessage)
-          );
-        }
-        await broadcastStatus();
+        await resumeHumanTakeover(tabId);
       } else if (event === 'detached') {
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(
@@ -1537,33 +2188,44 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return true;
   }
 
-  if (msg.type === 'panel.setTabPaused') {
+  if (msg.type === 'panel.stopTab') {
     const tabId = Number(msg.tabId);
-    const paused = Boolean(msg.paused);
     void (async () => {
       await ensureInitialized();
-      const session = sessions.get(tabId);
-      if (session) {
-        session.paused = paused;
-        session.mode = paused ? 'paused' : 'working';
-        if (paused) {
-          session.grantEpoch = ++nextGrantEpoch;
-          session.note = 'Paused from Side Panel';
-          await detachDebugger(tabId);
-        } else {
-          session.note = null;
-          session.activity = 'Resumed';
-          const waiter = takeoverWaiters.get(tabId);
-          if (waiter) {
-            clearTimeout(waiter.timer);
-            takeoverWaiters.delete(tabId);
-            waiter.resolve({ resumed: true });
-          }
-        }
-        await persistSessionState();
-        await syncOverlayToTab(session);
-        await broadcastStatus();
+      await stopTabExecution(tabId);
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'panel.detachAllTabs') {
+    void (async () => {
+      await ensureInitialized();
+      for (const tid of Array.from(sessions.keys())) {
+        await detachControlledTab(tid, { ungroup: true, disposeOverlay: true });
       }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'panel.closeAllTabs') {
+    void (async () => {
+      await ensureInitialized();
+      for (const tid of Array.from(sessions.keys())) {
+        await detachControlledTab(tid, { ungroup: false, disposeOverlay: false });
+        await chrome.tabs.remove(tid).catch(() => {});
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (msg.type === 'panel.resumeTakeover') {
+    const tabId = Number(msg.tabId);
+    void (async () => {
+      await ensureInitialized();
+      await resumeHumanTakeover(tabId);
       sendResponse({ ok: true });
     })();
     return true;
@@ -1604,6 +2266,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
         bridgePort: cachedSettings.bridgePort,
         profileName: cachedSettings.profileName,
         groupColor: cachedSettings.groupColor,
+        indicatorPosition: cachedSettings.indicatorPosition ?? 'top',
         allowEvaluate: cachedSettings.allowEvaluate,
         idleDetachSec: cachedSettings.idleDetachSec,
         blocklist: cachedSettings.blocklist
@@ -1617,13 +2280,17 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
       if (prevColor !== cachedSettings.groupColor) {
         const seenGroups = new Set<number>();
         for (const s of sessions.values()) {
-          if (s.groupId >= 0 && !seenGroups.has(s.groupId)) {
+          if (s.sessionKey === 'default') {
+            s.groupColor = cachedSettings.groupColor;
+          }
+          if (s.groupId >= 0 && s.sessionKey === 'default' && !seenGroups.has(s.groupId)) {
             seenGroups.add(s.groupId);
             await chrome.tabGroups
               .update(s.groupId, { color: cachedSettings.groupColor })
               .catch(() => {});
           }
         }
+        await persistSessionState();
       }
 
       if (prevPort !== cachedSettings.bridgePort || secretOverride) {

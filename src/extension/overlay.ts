@@ -1,9 +1,14 @@
-import type { TakeoverMode } from '../shared/index.js';
+import {
+  computeCursorTrajectory,
+  type IndicatorPosition,
+  type TakeoverMode
+} from '../shared/index.js';
 
 export interface OverlayStatePayload {
   mode: TakeoverMode;
   activity: string;
   note?: string | null;
+  position?: IndicatorPosition;
 }
 
 export interface PointerEventPayload {
@@ -38,12 +43,17 @@ const OVERLAY_CSS = `
   transition: opacity 180ms ease;
 }
 
-.root[data-mode="hidden"] {
+.root[data-mode="hidden"],
+.root[data-mode="idle"] {
   opacity: 0;
   visibility: hidden;
 }
 
-.root[data-mode="paused"],
+.root[data-captured="true"] {
+  opacity: 0 !important;
+  transition: none !important;
+}
+
 .root[data-mode="waiting_human"] {
   --accent: #f59e0b;
   --accent-2: #f97316;
@@ -51,26 +61,10 @@ const OVERLAY_CSS = `
 }
 
 .root[data-mode="finished"] {
+  --border-size: 2px;
   --accent: #10b981;
   --accent-2: #06b6d4;
   --accent-glow: rgba(16, 185, 129, 0.36);
-}
-
-/* Protective shield during agent control */
-.shield {
-  display: none;
-  position: fixed;
-  inset: 0;
-  pointer-events: auto;
-  cursor: pointer;
-}
-
-.root[data-mode="working"] .shield {
-  display: block;
-}
-
-.root[data-agent-busy="true"] .shield {
-  pointer-events: none;
 }
 
 /* Glowing viewport frame */
@@ -79,7 +73,11 @@ const OVERLAY_CSS = `
   inset: 0;
   pointer-events: none;
   box-shadow: inset 0 0 24px var(--accent-glow);
-  transition: box-shadow 260ms ease;
+  transition: box-shadow 260ms ease, opacity 220ms ease;
+}
+
+.root[data-mode="finished"] .frame {
+  opacity: 0.65;
 }
 
 .bar {
@@ -113,13 +111,13 @@ const OVERLAY_CSS = `
   50% { transform: scale(1.35); opacity: 0.65; }
 }
 
-/* Top-center indicator bar */
+/* Top/bottom-center indicator bar */
 .indicator-bar {
   position: fixed;
   top: 10px;
   left: 50%;
   transform: translateX(-50%);
-  min-width: 280px;
+  min-width: auto;
   max-width: calc(100vw - 32px);
   height: 40px;
   padding: 0 8px 0 8px;
@@ -134,6 +132,11 @@ const OVERLAY_CSS = `
   gap: 8px;
   pointer-events: auto;
   transition: border-color 220ms ease, box-shadow 220ms ease;
+}
+
+.root[data-position="bottom"] .indicator-bar {
+  top: auto;
+  bottom: 12px;
 }
 
 .avatar-btn {
@@ -198,7 +201,6 @@ const OVERLAY_CSS = `
   max-width: 300px;
 }
 
-.root[data-mode="paused"] .activity,
 .root[data-mode="waiting_human"] .activity {
   color: #fcd34d;
   font-weight: 500;
@@ -229,14 +231,39 @@ const OVERLAY_CSS = `
   filter: brightness(1.1);
 }
 
-.btn-pause {
-  background: rgba(255, 255, 255, 0.14);
-  color: #f8fafc;
+.btn-stop {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
 }
 
 .btn-done {
   background: #2563eb;
   color: #ffffff;
+}
+
+.btn-dock {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(248, 250, 252, 0.72);
+}
+
+.btn-dock:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.btn-dock svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  transition: transform 180ms ease;
+}
+
+.root[data-position="bottom"] .btn-dock svg {
+  transform: rotate(180deg);
 }
 
 .btn-close {
@@ -254,29 +281,6 @@ const OVERLAY_CSS = `
   color: #fecaca;
 }
 
-/* Shield hover hint */
-.hint {
-  position: fixed;
-  top: 0;
-  left: 0;
-  transform: translate(14px, 16px);
-  padding: 5px 10px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #f8fafc;
-  font-size: 11.5px;
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 150ms ease;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-}
-
-.root[data-hint="true"] .hint {
-  opacity: 1;
-}
-
 /* Smooth animated virtual cursor */
 .cursor {
   position: fixed;
@@ -285,7 +289,7 @@ const OVERLAY_CSS = `
   pointer-events: none;
   opacity: 0;
   transform: translate3d(-100px, -100px, 0);
-  transition: transform 230ms var(--ease), opacity 180ms ease;
+  transition: opacity 160ms ease;
   will-change: transform, opacity;
   z-index: 10;
 }
@@ -311,6 +315,7 @@ const OVERLAY_CSS = `
   width: 24px;
   height: 24px;
   display: block;
+  transform-origin: 4px 3px;
 }
 
 .cursor-tag {
@@ -351,6 +356,11 @@ const OVERLAY_CSS = `
 }
 `;
 
+function buildBadgeFaviconUrl(color: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="16" fill="${color}"/><path d="M16 6.5L8.2 24.5h3.5l1.6-4h5.4l1.6 4h3.5L16 6.5zm-1.5 11.2L16 13.7l1.5 4h-3z" fill="#ffffff"/></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
 function reparentToTopLayer(host: HTMLElement): void {
   const targetParent = document.documentElement || document.body;
   if (!targetParent) return;
@@ -372,21 +382,31 @@ function reparentToTopLayer(host: HTMLElement): void {
 class AntigravityOverlayController {
   private readonly host: HTMLDivElement;
   private readonly root: HTMLDivElement;
-  private readonly shield: HTMLDivElement;
   private readonly titleEl: HTMLSpanElement;
+  private readonly sepEl: HTMLSpanElement;
   private readonly activityEl: HTMLSpanElement;
+  private readonly dockBtn: HTMLButtonElement;
   private readonly primaryBtn: HTMLButtonElement;
   private readonly closeBtn: HTMLButtonElement;
-  private readonly hint: HTMLDivElement;
   private readonly cursor: HTMLDivElement;
+  private readonly cursorSvg: SVGSVGElement;
   private readonly cursorTag: HTMLSpanElement;
 
   private state: OverlayStatePayload = {
     mode: 'hidden',
     activity: ''
   };
-  private hintTimer: number | null = null;
+  private position: IndicatorPosition = 'top';
+  private cursorPos: { x: number; y: number } | null = null;
+  private moveAnim: Animation | null = null;
+  private leanAnim: Animation | null = null;
   private cursorIdleTimer: number | null = null;
+  private keepAliveCtx: AudioContext | null = null;
+  private keepAliveSrc: ConstantSourceNode | null = null;
+  private savedFavicons: Array<{ el: HTMLLinkElement; href: string }> | null = null;
+  private injectedFavicon: HTMLLinkElement | null = null;
+  private currentFaviconMode: 'working' | 'waiting_human' | null = null;
+  private cleanupListeners: (() => void) | null = null;
   private disposed = false;
 
   constructor() {
@@ -411,11 +431,8 @@ class AntigravityOverlayController {
     this.root = document.createElement('div');
     this.root.className = 'root';
     this.root.dataset.mode = 'hidden';
-    this.root.dataset.hint = 'false';
-    this.root.dataset.agentBusy = 'false';
-
-    this.shield = document.createElement('div');
-    this.shield.className = 'shield';
+    this.root.dataset.captured = 'false';
+    this.root.dataset.position = this.position;
 
     const frame = document.createElement('div');
     frame.className = 'frame';
@@ -446,30 +463,52 @@ class AntigravityOverlayController {
 
     this.titleEl = document.createElement('span');
     this.titleEl.className = 'title';
-    this.titleEl.textContent = 'Antigravity is controlling this tab';
+    this.titleEl.textContent = 'Antigravity is active';
 
-    const sep = document.createElement('span');
-    sep.className = 'sep';
-    sep.textContent = '•';
+    this.sepEl = document.createElement('span');
+    this.sepEl.className = 'sep';
+    this.sepEl.textContent = '•';
 
     this.activityEl = document.createElement('span');
     this.activityEl.className = 'activity';
     this.activityEl.textContent = '';
 
-    textGroup.append(this.titleEl, sep, this.activityEl);
+    textGroup.append(this.titleEl, this.sepEl, this.activityEl);
 
     const actions = document.createElement('div');
     actions.className = 'actions';
 
+    const svgNS = 'http://www.w3.org/2000/svg';
+
+    this.dockBtn = document.createElement('button');
+    this.dockBtn.type = 'button';
+    this.dockBtn.className = 'btn btn-dock';
+    this.dockBtn.title = 'Move indicator to bottom';
+    const dockSvg = document.createElementNS(svgNS, 'svg');
+    dockSvg.setAttribute('viewBox', '0 0 14 14');
+    const dockPath = document.createElementNS(svgNS, 'path');
+    dockPath.setAttribute('d', 'M3 5.5L7 9.5L11 5.5');
+    dockPath.setAttribute('stroke', 'currentColor');
+    dockPath.setAttribute('stroke-width', '1.6');
+    dockPath.setAttribute('stroke-linecap', 'round');
+    dockPath.setAttribute('stroke-linejoin', 'round');
+    dockPath.setAttribute('fill', 'none');
+    dockSvg.appendChild(dockPath);
+    this.dockBtn.appendChild(dockSvg);
+    this.dockBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.togglePosition();
+    });
+
     this.primaryBtn = document.createElement('button');
     this.primaryBtn.type = 'button';
-    this.primaryBtn.className = 'btn btn-pause';
+    this.primaryBtn.className = 'btn btn-stop';
     this.primaryBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (this.state.mode === 'working') {
-        this.pauseByUser();
-      } else if (this.state.mode === 'paused' || this.state.mode === 'waiting_human') {
-        this.resumeToAgent();
+        this.stopByUser();
+      } else if (this.state.mode === 'waiting_human') {
+        this.doneByUser();
       }
     });
 
@@ -484,12 +523,8 @@ class AntigravityOverlayController {
       this.apply({ mode: 'hidden', activity: '' });
     });
 
-    actions.append(this.primaryBtn, this.closeBtn);
+    actions.append(this.dockBtn, this.primaryBtn, this.closeBtn);
     indicatorBar.append(avatarBtn, statusDot, textGroup, actions);
-
-    this.hint = document.createElement('div');
-    this.hint.className = 'hint';
-    this.hint.textContent = 'Click or press Esc to take control';
 
     this.cursor = document.createElement('div');
     this.cursor.className = 'cursor';
@@ -499,7 +534,6 @@ class AntigravityOverlayController {
     const cursorInner = document.createElement('div');
     cursorInner.className = 'cursor-inner';
 
-    const svgNS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNS, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
     const path = document.createElementNS(svgNS, 'path');
@@ -514,10 +548,11 @@ class AntigravityOverlayController {
     this.cursorTag.className = 'cursor-tag';
     this.cursorTag.textContent = 'Antigravity';
 
+    this.cursorSvg = svg;
     cursorInner.append(svg, this.cursorTag);
     this.cursor.appendChild(cursorInner);
 
-    this.root.append(this.shield, frame, indicatorBar, this.hint, this.cursor);
+    this.root.append(frame, indicatorBar, this.cursor);
     shadow.appendChild(this.root);
 
     this.bindEvents();
@@ -531,65 +566,158 @@ class AntigravityOverlayController {
     }
   }
 
+  private cancelCursorAnimations(): void {
+    try {
+      this.moveAnim?.cancel();
+    } catch {
+      // ignore
+    }
+    try {
+      this.leanAnim?.cancel();
+    } catch {
+      // ignore
+    }
+    this.moveAnim = null;
+    this.leanAnim = null;
+  }
+
   private bindEvents(): void {
-    this.shield.addEventListener('pointermove', (e) => {
-      if (this.state.mode !== 'working') return;
-      this.hint.style.left = `${Math.min(window.innerWidth - 260, Math.max(8, Math.round(e.clientX)))}px`;
-      this.hint.style.top = `${Math.min(window.innerHeight - 40, Math.max(8, Math.round(e.clientY)))}px`;
-      this.root.dataset.hint = 'true';
-      if (this.hintTimer !== null) clearTimeout(this.hintTimer);
-      this.hintTimer = window.setTimeout(() => {
-        this.root.dataset.hint = 'false';
-      }, 1500);
-    });
-
-    this.shield.addEventListener('pointerleave', () => {
-      this.root.dataset.hint = 'false';
-    });
-
-    this.shield.addEventListener('click', (e) => {
-      if (!e.isTrusted || this.state.mode !== 'working') return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      this.pauseByUser();
-    });
-
-    window.addEventListener(
-      'keydown',
-      (e) => {
-        if (!e.isTrusted) return;
-        if (this.state.mode === 'working' && e.key === 'Escape') {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          this.pauseByUser();
-        }
-      },
-      true
-    );
-
     const ensureTopLayer = (e: Event) => {
       if (e.target === this.host) return;
-      if (!this.disposed && this.state.mode !== 'hidden') {
+      if (!this.disposed && this.state.mode !== 'hidden' && this.state.mode !== 'idle') {
         reparentToTopLayer(this.host);
       }
     };
+    const onBeforeUnload = () => {
+      this.stopKeepAlive();
+      this.restoreFavicon();
+    };
     document.addEventListener('fullscreenchange', ensureTopLayer, true);
     document.addEventListener('toggle', ensureTopLayer, true);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    this.cleanupListeners = () => {
+      document.removeEventListener('fullscreenchange', ensureTopLayer, true);
+      document.removeEventListener('toggle', ensureTopLayer, true);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
   }
 
-  private pauseByUser(): void {
-    this.root.dataset.hint = 'false';
+  private setPosition(pos: IndicatorPosition): void {
+    this.position = pos;
+    this.root.dataset.position = pos;
+    this.dockBtn.title = pos === 'bottom' ? 'Move indicator to top' : 'Move indicator to bottom';
+  }
+
+  private togglePosition(): void {
+    const nextPos: IndicatorPosition = this.position === 'top' ? 'bottom' : 'top';
+    this.setPosition(nextPos);
+    this.notifyRuntime({ type: 'overlay.setPosition', position: nextPos });
+  }
+
+  private startKeepAlive(): void {
+    try {
+      if (this.keepAliveCtx) {
+        if (this.keepAliveCtx.state === 'suspended') {
+          void this.keepAliveCtx.resume().catch(() => {});
+        }
+        return;
+      }
+      const Ctx = window.AudioContext;
+      if (typeof Ctx !== 'function') return;
+      const ctx = new Ctx();
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      const src = ctx.createConstantSource();
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      src.start();
+      this.keepAliveCtx = ctx;
+      this.keepAliveSrc = src;
+    } catch {
+      this.stopKeepAlive();
+    }
+  }
+
+  private stopKeepAlive(): void {
+    try {
+      this.keepAliveSrc?.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      this.keepAliveSrc?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      void this.keepAliveCtx?.close().catch(() => {});
+    } catch {
+      // ignore
+    }
+    this.keepAliveSrc = null;
+    this.keepAliveCtx = null;
+  }
+
+  private applyFavicon(mode: 'working' | 'waiting_human'): void {
+    if (this.currentFaviconMode === mode) return;
+    const color = mode === 'waiting_human' ? '#f59e0b' : '#2563eb';
+    const badgeUrl = buildBadgeFaviconUrl(color);
+
+    if (this.savedFavicons === null) {
+      const existing = Array.from(
+        document.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]')
+      ).filter((el) => !el.hasAttribute('data-agy-favicon'));
+      this.savedFavicons = existing.map((el) => ({ el, href: el.href }));
+    }
+
+    if (this.savedFavicons.length > 0) {
+      for (const entry of this.savedFavicons) {
+        if (entry.el.isConnected) {
+          entry.el.href = badgeUrl;
+        }
+      }
+    } else if (document.head) {
+      if (!this.injectedFavicon || !this.injectedFavicon.isConnected) {
+        const link = document.createElement('link');
+        link.rel = 'icon';
+        link.setAttribute('data-agy-favicon', '1');
+        document.head.appendChild(link);
+        this.injectedFavicon = link;
+      }
+      this.injectedFavicon.href = badgeUrl;
+    }
+
+    this.currentFaviconMode = mode;
+  }
+
+  private restoreFavicon(): void {
+    if (this.savedFavicons) {
+      for (const entry of this.savedFavicons) {
+        if (entry.el.isConnected) {
+          entry.el.href = entry.href;
+        }
+      }
+      this.savedFavicons = null;
+    }
+    if (this.injectedFavicon) {
+      this.injectedFavicon.remove();
+      this.injectedFavicon = null;
+    }
+    this.currentFaviconMode = null;
+  }
+
+  private stopByUser(): void {
     this.apply({
-      mode: 'paused',
-      activity: 'Paused — click Done to hand control back'
+      mode: 'idle',
+      activity: ''
     });
-    this.notifyRuntime({ type: 'overlay.event', event: 'paused' });
+    this.notifyRuntime({ type: 'overlay.event', event: 'stopped' });
   }
 
-  private resumeToAgent(): void {
+  private doneByUser(): void {
     this.apply({
-      mode: 'working',
-      activity: 'Resuming…'
+      mode: 'idle',
+      activity: ''
     });
     this.notifyRuntime({ type: 'overlay.event', event: 'resumed' });
   }
@@ -598,34 +726,59 @@ class AntigravityOverlayController {
     const mode = this.state.mode;
     this.root.dataset.mode = mode;
 
+    let activityText = '';
     if (mode === 'working') {
-      this.titleEl.textContent = 'Antigravity is controlling this tab';
-      this.activityEl.textContent = this.state.activity || 'Working…';
+      this.titleEl.textContent = 'Antigravity is working';
+      activityText = this.state.activity || 'Working…';
       this.primaryBtn.style.display = 'inline-flex';
-      this.primaryBtn.className = 'btn btn-pause';
-      this.primaryBtn.textContent = 'Pause';
-    } else if (mode === 'paused' || mode === 'waiting_human') {
-      this.titleEl.textContent = 'You are in control';
-      this.activityEl.textContent =
-        this.state.note || this.state.activity || 'Finish your step and click Done to resume';
+      this.primaryBtn.className = 'btn btn-stop';
+      this.primaryBtn.textContent = 'Stop';
+    } else if (mode === 'waiting_human') {
+      this.titleEl.textContent = 'Your turn';
+      activityText =
+        this.state.note || this.state.activity || 'Complete this step, then click Done';
       this.primaryBtn.style.display = 'inline-flex';
       this.primaryBtn.className = 'btn btn-done';
       this.primaryBtn.textContent = 'Done';
     } else if (mode === 'finished') {
       this.titleEl.textContent = 'Antigravity finished';
-      this.activityEl.textContent = this.state.activity || 'Task complete';
+      activityText = this.state.activity || 'Task complete';
       this.primaryBtn.style.display = 'none';
     }
+
+    this.activityEl.textContent = activityText;
+    const hasActivity = activityText.length > 0;
+    this.sepEl.style.display = hasActivity ? 'inline' : 'none';
+    this.activityEl.style.display = hasActivity ? 'inline' : 'none';
   }
 
   apply(next: OverlayStatePayload): void {
     if (this.disposed) return;
     this.state = next;
 
-    if (next.mode === 'hidden') {
-      this.root.dataset.mode = 'hidden';
-      this.root.dataset.hint = 'false';
+    if (next.position === 'top' || next.position === 'bottom') {
+      this.setPosition(next.position);
+    }
+
+    if (next.mode === 'working') {
+      this.startKeepAlive();
+      this.applyFavicon('working');
+    } else if (next.mode === 'waiting_human') {
+      this.stopKeepAlive();
+      this.applyFavicon('waiting_human');
+    } else {
+      this.stopKeepAlive();
+      this.restoreFavicon();
+    }
+
+    if (next.mode === 'hidden' || next.mode === 'idle') {
+      this.root.dataset.mode = next.mode;
       this.cursor.dataset.shown = 'false';
+      this.cancelCursorAnimations();
+      if (this.cursorIdleTimer !== null) {
+        clearTimeout(this.cursorIdleTimer);
+        this.cursorIdleTimer = null;
+      }
       try {
         if (this.host.matches(':popover-open')) {
           (this.host as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
@@ -641,41 +794,92 @@ class AntigravityOverlayController {
     reparentToTopLayer(this.host);
   }
 
-  setAgentBusy(active: boolean): void {
+  setCaptureHidden(hidden: boolean): void {
     if (this.disposed) return;
-    this.root.dataset.agentBusy = String(active);
+    this.root.dataset.captured = hidden ? 'true' : 'false';
   }
 
-  pointer(ev: PointerEventPayload): void {
-    if (this.disposed || this.state.mode === 'hidden') return;
-    const x = Math.round(ev.x);
-    const y = Math.round(ev.y);
-    this.cursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  pointer(ev: PointerEventPayload): number {
+    if (this.disposed || this.state.mode === 'hidden' || this.state.mode === 'idle') return 0;
+    const target = {
+      x: Math.round(ev.x),
+      y: Math.round(ev.y)
+    };
+    const from =
+      this.cursorPos ??
+      {
+        x: Math.min(Math.max(12, target.x - 56), Math.max(12, window.innerWidth - 12)),
+        y: Math.min(Math.max(12, target.y - 36), Math.max(12, window.innerHeight - 12))
+      };
+
     this.cursor.dataset.shown = 'true';
     if (ev.tag) {
       this.cursorTag.textContent = ev.tag;
     }
-    if (ev.kind === 'down') {
-      this.cursor.dataset.pressed = 'true';
-      const ripple = document.createElement('div');
-      ripple.className = 'ripple';
-      ripple.style.left = `${x}px`;
-      ripple.style.top = `${y}px`;
-      this.root.appendChild(ripple);
-      window.setTimeout(() => ripple.remove(), 460);
-    } else if (ev.kind === 'up') {
-      this.cursor.dataset.pressed = 'false';
+
+    let durationMs = 0;
+    if (ev.kind === 'move') {
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const trajectory = computeCursorTrajectory(from, target, { reducedMotion });
+      durationMs = trajectory.durationMs;
+      this.cancelCursorAnimations();
+      this.cursor.style.transform = `translate3d(${target.x}px, ${target.y}px, 0)`;
+      this.cursorSvg.style.transform = 'rotate(0deg)';
+
+      if (durationMs > 0 && typeof this.cursor.animate === 'function') {
+        const moveAnim = this.cursor.animate(
+          trajectory.points.map((pt) => ({ transform: `translate3d(${pt.x}px, ${pt.y}px, 0)` })),
+          { duration: durationMs, fill: 'none' }
+        );
+        moveAnim.onfinish = () => {
+          if (this.moveAnim === moveAnim) this.moveAnim = null;
+        };
+        this.moveAnim = moveAnim;
+
+        const leanAnim = this.cursorSvg.animate(
+          trajectory.anglesDeg.map((deg) => ({ transform: `rotate(${deg}deg)` })),
+          { duration: durationMs, fill: 'none' }
+        );
+        leanAnim.onfinish = () => {
+          if (this.leanAnim === leanAnim) this.leanAnim = null;
+        };
+        this.leanAnim = leanAnim;
+      }
+      this.cursorPos = target;
+    } else {
+      this.cancelCursorAnimations();
+      this.cursor.style.transform = `translate3d(${target.x}px, ${target.y}px, 0)`;
+      this.cursorSvg.style.transform = 'rotate(0deg)';
+      this.cursorPos = target;
+
+      if (ev.kind === 'down') {
+        this.cursor.dataset.pressed = 'true';
+        const ripple = document.createElement('div');
+        ripple.className = 'ripple';
+        ripple.style.left = `${target.x}px`;
+        ripple.style.top = `${target.y}px`;
+        this.root.appendChild(ripple);
+        window.setTimeout(() => ripple.remove(), 460);
+      } else if (ev.kind === 'up') {
+        this.cursor.dataset.pressed = 'false';
+      }
     }
 
     if (this.cursorIdleTimer !== null) clearTimeout(this.cursorIdleTimer);
     this.cursorIdleTimer = window.setTimeout(() => {
       this.cursor.dataset.shown = 'false';
-    }, 2600);
+    }, 1400);
+
+    return durationMs;
   }
 
   dispose(): void {
     this.disposed = true;
-    if (this.hintTimer !== null) clearTimeout(this.hintTimer);
+    this.cleanupListeners?.();
+    this.cleanupListeners = null;
+    this.stopKeepAlive();
+    this.restoreFavicon();
+    this.cancelCursorAnimations();
     if (this.cursorIdleTimer !== null) clearTimeout(this.cursorIdleTimer);
     this.host.remove();
   }
@@ -699,22 +903,23 @@ class AntigravityOverlayController {
       type?: string;
       state?: OverlayStatePayload;
       pointer?: PointerEventPayload;
-      active?: boolean;
+      hidden?: boolean;
     };
 
     if (msg.type === 'overlay.apply' && msg.state) {
       controller.apply(msg.state);
       return false;
     }
-    if (msg.type === 'overlay.agentBusy') {
-      controller.setAgentBusy(Boolean(msg.active));
+    if (msg.type === 'overlay.captureHidden') {
+      controller.setCaptureHidden(Boolean(msg.hidden));
       requestAnimationFrame(() => {
         requestAnimationFrame(() => sendResponse({ ok: true }));
       });
       return true;
     }
     if (msg.type === 'overlay.pointer' && msg.pointer) {
-      controller.pointer(msg.pointer);
+      const durationMs = controller.pointer(msg.pointer);
+      sendResponse({ ok: true, durationMs });
       return false;
     }
     if (msg.type === 'overlay.dispose') {

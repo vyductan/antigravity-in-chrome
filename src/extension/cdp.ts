@@ -465,6 +465,53 @@ export async function dispatchClick(
   }
 }
 
+export async function dispatchDrag(
+  tabId: number,
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  steps = 12
+): Promise<void> {
+  await attachDebugger(tabId);
+  const totalSteps = Math.max(2, Math.min(40, Math.round(steps)));
+
+  await cdp(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: from.x,
+    y: from.y
+  });
+  await cdp(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: from.x,
+    y: from.y,
+    button: 'left',
+    buttons: 1,
+    clickCount: 1
+  });
+
+  for (let i = 1; i <= totalSteps; i++) {
+    const t = i / totalSteps;
+    const x = from.x + (to.x - from.x) * t;
+    const y = from.y + (to.y - from.y) * t;
+    await cdp(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x,
+      y,
+      button: 'left',
+      buttons: 1
+    });
+    await new Promise((r) => setTimeout(r, 16));
+  }
+
+  await cdp(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: to.x,
+    y: to.y,
+    button: 'left',
+    buttons: 0,
+    clickCount: 1
+  });
+}
+
 const SPECIAL_KEY_MAP: Record<
   string,
   { key: string; code: string; keyCode: number; text?: string }
@@ -936,4 +983,103 @@ export async function evaluateExpression(tabId: number, expression: string): Pro
     );
   }
   return res.result?.value ?? res.result?.description ?? null;
+}
+
+export async function extractPageText(
+  tabId: number,
+  opts: { selector?: string; maxChars?: number } = {}
+): Promise<{
+  url: string;
+  title: string;
+  text: string;
+  totalChars: number;
+  truncated: boolean;
+}> {
+  await attachDebugger(tabId);
+  const maxChars = Math.max(500, Math.min(100_000, Math.round(opts.maxChars ?? 15_000)));
+  const selector = opts.selector?.trim() || null;
+
+  const [tab, evalRes] = await Promise.all([
+    chrome.tabs.get(tabId),
+    cdp<{
+      result?: {
+        value?: { error?: string; text?: string; totalChars?: number; truncated?: boolean };
+      };
+    }>(tabId, 'Runtime.evaluate', {
+      expression: `(() => {
+        const reqSel = ${JSON.stringify(selector)};
+        const limit = ${JSON.stringify(maxChars)};
+        let rootEl = null;
+        if (reqSel) {
+          rootEl = document.querySelector(reqSel);
+          if (!rootEl) return { error: 'Selector "' + reqSel + '" not found on page.' };
+        } else {
+          const landmark = document.querySelector('main, article, [role="main"]');
+          if (landmark && (landmark.innerText || '').trim().length >= 200) {
+            rootEl = landmark;
+          } else {
+            rootEl = document.body || document.documentElement;
+          }
+        }
+        if (!rootEl) return { text: '', totalChars: 0, truncated: false };
+
+        const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'IFRAME']);
+        const blockTags = new Set([
+          'P', 'DIV', 'SECTION', 'ARTICLE', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+          'TR', 'BR', 'BLOCKQUOTE', 'PRE', 'HEADER', 'FOOTER'
+        ]);
+        const parts = [];
+        const isHidden = (el) => {
+          if (el.hasAttribute('data-antigravity-in-chrome-overlay')) return true;
+          if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return true;
+          if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password') return true;
+          const style = window.getComputedStyle(el);
+          return style.display === 'none' || style.visibility === 'hidden';
+        };
+        const walk = (node) => {
+          if (!node) return;
+          if (node.nodeType === Node.TEXT_NODE) {
+            const val = node.nodeValue || '';
+            if (val.trim()) parts.push(val);
+            return;
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const el = node;
+          if (skipTags.has(el.tagName) || isHidden(el)) return;
+          const isBlock = blockTags.has(el.tagName);
+          if (isBlock) parts.push('\\n');
+          for (const child of el.childNodes) walk(child);
+          if (isBlock) parts.push('\\n');
+        };
+        walk(rootEl);
+
+        const cleaned = parts
+          .join(' ')
+          .replace(/[ \\t\\r\\f\\v]+/g, ' ')
+          .replace(/ *\\n */g, '\\n')
+          .replace(/\\n{3,}/g, '\\n\\n')
+          .trim();
+
+        return {
+          text: cleaned.slice(0, limit),
+          totalChars: cleaned.length,
+          truncated: cleaned.length > limit
+        };
+      })()`,
+      returnByValue: true
+    })
+  ]);
+
+  const val = evalRes.result?.value;
+  if (val?.error) {
+    throw new Error(val.error);
+  }
+
+  return {
+    url: scrubSensitiveUrl(tab.url || ''),
+    title: tab.title || '',
+    text: val?.text ?? '',
+    totalChars: val?.totalChars ?? 0,
+    truncated: Boolean(val?.truncated)
+  };
 }

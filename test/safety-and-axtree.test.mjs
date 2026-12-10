@@ -6,8 +6,13 @@ import { test } from 'node:test';
 import {
   buildAuthCanonical,
   buildCompactAxSnapshot,
+  computeCursorTrajectory,
+  formatGroupTitleWithStatus,
   hmacSha256Hex,
+  pickSessionGroupColor,
   prescreenUrl,
+  resolveWindowSize,
+  sanitizeGroupTitle,
   scrubSensitiveUrl,
   sha256Hex,
   signRequestHeaders,
@@ -15,6 +20,7 @@ import {
   verifyTimestampWindow
 } from '../dist/shared/index.js';
 import { loadOrCreateBridgeConfig, validateUploadFiles } from '../dist/bridge/config.js';
+import { formatSnapshotResult, formatStatusResult } from '../dist/bridge/mcp.js';
 
 test('HMAC signing, verification, tamper rejection, and timestamp expiry', async () => {
   const secret = 'test-secret-key-0123456789abcdef';
@@ -198,4 +204,84 @@ test('buildCompactAxSnapshot generates refs, redacts passwords, and honors inter
   assert.equal(interactiveSnap.elements.length, 2);
   assert.equal(interactiveSnap.truncated, true);
   assert.equal(interactiveSnap.elements[0].role, 'textbox');
+});
+
+test('group title sanitization, status prefixes, color cycling, and curved cursor trajectory', () => {
+  assert.equal(sanitizeGroupTitle(undefined), 'Antigravity');
+  assert.equal(sanitizeGroupTitle('   ⌛   🔔  ✅   '), 'Antigravity');
+  assert.equal(sanitizeGroupTitle('⌛  Checkout   Fix '), 'Checkout Fix');
+  const clamped = sanitizeGroupTitle('Very Long Session Group Title Exceeding Limit');
+  assert.ok(clamped.length <= 28 && clamped.endsWith('…'));
+
+  assert.equal(formatGroupTitleWithStatus('Checkout', 'idle'), 'Checkout');
+  assert.equal(formatGroupTitleWithStatus('Checkout', 'working'), '⌛ Checkout');
+  assert.equal(formatGroupTitleWithStatus('⌛ Checkout', 'waiting_human'), '🔔 Checkout');
+  assert.equal(formatGroupTitleWithStatus('Checkout', 'finished'), '✅ Checkout');
+
+  assert.equal(pickSessionGroupColor('blue', []), 'blue');
+  assert.equal(pickSessionGroupColor('blue', ['blue']), 'cyan');
+  assert.equal(
+    pickSessionGroupColor('blue', ['blue', 'cyan', 'purple', 'green', 'orange', 'pink', 'yellow', 'red', 'grey']),
+    'blue'
+  );
+
+  const reduced = computeCursorTrajectory({ x: 10, y: 10 }, { x: 400, y: 300 }, { reducedMotion: true });
+  assert.equal(reduced.durationMs, 0);
+  assert.deepEqual(reduced.points, [{ x: 400, y: 300 }]);
+
+  const tiny = computeCursorTrajectory({ x: 50, y: 50 }, { x: 50.2, y: 50.1 });
+  assert.equal(tiny.durationMs, 0);
+
+  const shortMove = computeCursorTrajectory({ x: 100, y: 100 }, { x: 130, y: 120 });
+  assert.ok(shortMove.durationMs >= 140 && shortMove.durationMs <= 380);
+  assert.deepEqual(shortMove.points[0], { x: 100, y: 100 });
+  assert.deepEqual(shortMove.points[shortMove.points.length - 1], { x: 130, y: 120 });
+  assert.equal(shortMove.anglesDeg[0], 0);
+  assert.equal(shortMove.anglesDeg[shortMove.anglesDeg.length - 1], 0);
+
+  const longMove = computeCursorTrajectory({ x: 20, y: 40 }, { x: 920, y: 640 });
+  assert.ok(longMove.durationMs >= 140 && longMove.durationMs <= 380);
+  assert.ok(longMove.durationMs > shortMove.durationMs);
+  assert.deepEqual(longMove.points[0], { x: 20, y: 40 });
+  assert.deepEqual(longMove.points[longMove.points.length - 1], { x: 920, y: 640 });
+  assert.ok(longMove.anglesDeg.every((deg) => Math.abs(deg) <= 9));
+
+  assert.deepEqual(resolveWindowSize({ preset: 'mobile' }), { width: 390, height: 844 });
+  assert.deepEqual(resolveWindowSize({ preset: 'tablet' }), { width: 820, height: 1180 });
+  assert.deepEqual(resolveWindowSize({ preset: 'desktop', width: 1600 }), { width: 1600, height: 900 });
+  assert.deepEqual(resolveWindowSize({ width: 100, height: 9999 }), { width: 320, height: 2400 });
+  assert.throws(() => resolveWindowSize({}), /Provide a preset/);
+});
+
+test('formatSnapshotResult and formatStatusResult trim MCP payloads and tool names stay within 64 chars', () => {
+  const rawSnap = {
+    url: 'http://localhost:8888/tools/deals',
+    title: 'AI Deals',
+    viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0 },
+    elements: [{ ref: 'e1' }, { ref: 'e2' }],
+    textTree: '[e1] button "Scan"',
+    truncated: false
+  };
+
+  const compact = formatSnapshotResult(rawSnap);
+  assert.equal('elements' in compact, false);
+  assert.equal(compact.elementCount, 2);
+  assert.equal(compact.textTree, '[e1] button "Scan"');
+
+  const full = formatSnapshotResult(rawSnap, true);
+  assert.equal(full.elements.length, 2);
+
+  const logs = Array.from({ length: 30 }, (_, idx) => ({ id: String(idx), message: `log-${idx}` }));
+  const status = formatStatusResult({ extensionConnected: true, recentLogs: logs }, '/tmp/uploads');
+  assert.equal(status.totalRecentLogs, 30);
+  assert.equal(status.recentLogs.length, 15);
+  assert.equal(status.recentLogs[0].id, '15');
+
+  const mcpSource = fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'bridge', 'mcp.ts'), 'utf8');
+  const toolNames = [...mcpSource.matchAll(/server\.tool\(\s*'([^']+)'/g)].map((m) => m[1]);
+  assert.ok(toolNames.length >= 20);
+  for (const name of toolNames) {
+    const fullToolName = `mcp_antigravity-in-chrome_chrome_${name}`;
+    assert.match(fullToolName, /^[a-zA-Z0-9_-]{1,64}$/, `Tool name exceeds 64 chars: ${fullToolName}`);
+  }
 });

@@ -186,7 +186,7 @@ test('Multi-profile routing, secondary HubClient multiplexing, and batch abort p
             response: {
               id: req.id,
               ok: false,
-              error: { code: 'TAB_PAUSED', message: 'Tab 101 paused by user' }
+              error: { code: 'ACTION_STOPPED', message: 'Tab 101 stopped by user' }
             }
           })
         );
@@ -284,7 +284,7 @@ test('Multi-profile routing, secondary HubClient multiplexing, and batch abort p
     // Batch abort error propagates cleanly
     await assert.rejects(
       () => client.sendCommand('batch', { tabId: 101, steps: [{ action: 'click', x: 10, y: 10 }] }),
-      /Tab 101 paused by user/
+      /Tab 101 stopped by user/
     );
   } finally {
     await client.close();

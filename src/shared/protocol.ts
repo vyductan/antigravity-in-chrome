@@ -1,7 +1,7 @@
 export type TakeoverMode =
   | 'hidden'
+  | 'idle'
   | 'working'
-  | 'paused'
   | 'waiting_human'
   | 'finished';
 
@@ -23,6 +23,8 @@ export interface ControlledTabInfo {
   url: string;
   active: boolean;
   groupId: number;
+  groupTitle?: string;
+  groupColor?: TabGroupColor;
   grantEpoch: number;
   mode: TakeoverMode;
   activity: string;
@@ -38,16 +40,21 @@ export interface BrowserSummaryTab {
   url: string;
   active: boolean;
   groupId: number;
+  groupTitle?: string;
+  groupColor?: TabGroupColor;
   controlled: boolean;
   profileId?: string;
   profileName?: string;
 }
+
+export type IndicatorPosition = 'top' | 'bottom';
 
 export interface ExtensionSettings {
   bridgePort: number;
   profileId: string;
   profileName: string;
   groupColor: TabGroupColor;
+  indicatorPosition?: IndicatorPosition;
   allowEvaluate: boolean;
   idleDetachSec: number;
   blocklist: string[];
@@ -107,12 +114,15 @@ export type BrowserCommandName =
   | 'screenshot'
   | 'click'
   | 'hover'
+  | 'drag'
   | 'type'
   | 'press_key'
   | 'scroll'
   | 'select_option'
   | 'upload_file'
   | 'batch'
+  | 'resize_window'
+  | 'get_page_text'
   | 'request_human_takeover'
   | 'diagnostics'
   | 'evaluate'
@@ -123,6 +133,7 @@ export type BatchStep =
   | { action: 'wait'; ms?: number; text?: string; selector?: string; timeoutMs?: number }
   | { action: 'click'; ref?: string; selector?: string; x?: number; y?: number; button?: 'left' | 'right' | 'middle'; clickCount?: number }
   | { action: 'hover'; ref?: string; selector?: string; x?: number; y?: number }
+  | { action: 'drag'; fromRef?: string; fromSelector?: string; fromX?: number; fromY?: number; toRef?: string; toSelector?: string; toX?: number; toY?: number; steps?: number }
   | { action: 'type'; text: string; ref?: string; selector?: string; clear?: boolean; submit?: boolean; mode?: 'auto' | 'cdp' | 'react' }
   | { action: 'press_key'; key: string; modifiers?: string[] }
   | { action: 'scroll'; direction?: 'down' | 'up' | 'left' | 'right'; amount?: number; ref?: string; selector?: string }
@@ -134,6 +145,8 @@ export interface BrowserCommandRequest {
   command: BrowserCommandName;
   args: Record<string, unknown>;
   profileId?: string;
+  sessionId?: string;
+  groupTitle?: string;
   grantEpoch?: number;
   timeoutMs?: number;
 }
@@ -160,7 +173,7 @@ export type WireMessage =
       tabId: number;
       profileId?: string;
       grantEpoch?: number;
-      event: 'paused' | 'resumed' | 'detached';
+      event: 'stopped' | 'resumed' | 'detached';
     }
   | { type: 'log.append'; entry: ActivityLogEntry }
   | { type: 'bridge.state'; state: BridgeStateSnapshot };

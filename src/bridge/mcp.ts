@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { validateUploadFiles, type BridgeConfig } from './config.js';
@@ -53,6 +54,18 @@ const batchStepSchema = z.discriminatedUnion('action', [
     y: z.number().optional()
   }),
   z.object({
+    action: z.literal('drag'),
+    fromRef: z.string().optional(),
+    fromSelector: z.string().optional(),
+    fromX: z.number().optional(),
+    fromY: z.number().optional(),
+    toRef: z.string().optional(),
+    toSelector: z.string().optional(),
+    toX: z.number().optional(),
+    toY: z.number().optional(),
+    steps: z.number().int().min(2).max(40).optional()
+  }),
+  z.object({
     action: z.literal('type'),
     text: z.string(),
     ref: z.string().optional(),
@@ -84,14 +97,78 @@ const batchStepSchema = z.discriminatedUnion('action', [
     action: z.literal('snapshot'),
     interactiveOnly: z.boolean().optional(),
     selector: z.string().optional(),
-    maxNodes: z.number().int().min(10).max(400).optional()
+    maxNodes: z.number().int().min(10).max(400).optional(),
+    includeElements: z.boolean().optional()
   })
 ]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Strip the bulky raw `elements[]` array from AXTree snapshots unless the caller
+ * explicitly requests coordinates/DOM rects, keeping only `textTree` + summary fields.
+ */
+export function formatSnapshotResult(raw: unknown, includeElements = false): unknown {
+  if (includeElements || !isRecord(raw) || !Array.isArray(raw.elements) || typeof raw.textTree !== 'string') {
+    return raw;
+  }
+  const { elements, ...rest } = raw;
+  return {
+    ...rest,
+    elementCount: elements.length
+  };
+}
+
+/** Cap `recentLogs` in `browser_status` responses so polling stays compact. */
+export function formatStatusResult(state: unknown, uploadsDir: string, logLimit = 15): unknown {
+  if (!isRecord(state) || !Array.isArray(state.recentLogs)) {
+    return isRecord(state) ? { ...state, uploadsDir } : { state, uploadsDir };
+  }
+  const limit = Math.max(0, Math.min(200, Math.trunc(logLimit)));
+  const totalRecentLogs = state.recentLogs.length;
+  return {
+    ...state,
+    recentLogs: limit === 0 ? [] : state.recentLogs.slice(-limit),
+    totalRecentLogs,
+    uploadsDir
+  };
+}
+
+function formatBatchResult(raw: unknown, steps: Array<z.infer<typeof batchStepSchema>>): unknown {
+  if (!isRecord(raw) || !Array.isArray(raw.results)) return raw;
+  return {
+    ...raw,
+    results: raw.results.map((entry) => {
+      if (!isRecord(entry) || entry.action !== 'snapshot' || entry.ok !== true) return entry;
+      const idx = typeof entry.stepIndex === 'number' ? entry.stepIndex : -1;
+      const reqStep = idx >= 0 && idx < steps.length ? steps[idx] : undefined;
+      const includeElements = reqStep?.action === 'snapshot' ? Boolean(reqStep.includeElements) : false;
+      return {
+        ...entry,
+        result: formatSnapshotResult(entry.result, includeElements)
+      };
+    })
+  };
+}
 
 export function createAntigravityChromeMcpServer(
   transport: BridgeTransport,
   config: BridgeConfig
 ): McpServer {
+  const mcpSessionId = `mcp_${crypto.randomBytes(4).toString('hex')}`;
+  let sessionGroupTitle: string | undefined;
+
+  const resolveGroupTitle = (explicit?: string): string | undefined => {
+    const trimmed = explicit?.trim();
+    if (trimmed) {
+      sessionGroupTitle = trimmed;
+      return trimmed;
+    }
+    return sessionGroupTitle;
+  };
+
   const server = new McpServer({
     name: 'antigravity-in-chrome',
     version: '1.0.0'
@@ -100,14 +177,13 @@ export function createAntigravityChromeMcpServer(
   server.tool(
     'browser_status',
     'Get connection status of all connected Chrome extension profiles, controlled tabs, and recent activity logs.',
-    {},
-    async () => {
+    {
+      logLimit: z.number().int().min(0).max(200).optional().describe('Max recent activity logs to return (default 15)')
+    },
+    async ({ logLimit }) => {
       try {
         const state = await transport.getState();
-        return jsonText({
-          ...state,
-          uploadsDir: config.uploadsDir
-        });
+        return jsonText(formatStatusResult(state, config.uploadsDir, logLimit ?? 15));
       } catch (err) {
         return errorText(err);
       }
@@ -132,18 +208,33 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_open_tab',
-    'Open a new Chrome tab inside the Antigravity Tab Group with the glowing indicator bar and navigate to the URL.',
+    'Open or reuse a controlled Chrome tab inside the session Tab Group and navigate to the URL. By default reuses an existing idle blank or same-origin tab in this session unless newTab=true.',
     {
       url: z.string().url().describe('HTTP/HTTPS URL to open'),
-      active: z.boolean().optional().describe('Focus the new tab (default true)'),
+      active: z.boolean().optional().describe('Focus the tab (default true)'),
       label: z.string().optional().describe('Short task status shown in the indicator bar'),
+      newTab: z
+        .boolean()
+        .optional()
+        .describe('Force opening a brand-new tab instead of reusing an existing session tab (default false)'),
+      groupTitle: z
+        .string()
+        .optional()
+        .describe('Short Tab Group label for this chat/task (e.g. "Docs Check", "Checkout Fix")'),
       profileId: profileIdSchema
     },
-    async ({ url, active, label, profileId }) => {
+    async ({ url, active, label, newTab, groupTitle, profileId }) => {
       try {
         const result = await transport.sendCommand(
           'open_tab',
-          { url, active: active ?? true, label },
+          {
+            url,
+            active: active ?? true,
+            label,
+            newTab: newTab ?? false,
+            sessionId: mcpSessionId,
+            groupTitle: resolveGroupTitle(groupTitle)
+          },
           30000,
           profileId
         );
@@ -156,15 +247,29 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_attach_tab',
-    'Attach Antigravity control to an existing Chrome tab (adds it to the Antigravity Tab Group and mounts the indicator bar).',
+    'Attach Antigravity control to an existing Chrome tab (adds it to the session Tab Group).',
     {
       tabId: z.number().int().describe('Existing Chrome tabId'),
       label: z.string().optional().describe('Optional initial activity label'),
+      groupTitle: z
+        .string()
+        .optional()
+        .describe('Short Tab Group label for this chat/task (e.g. "GitHub PR", "Billing QA")'),
       profileId: profileIdSchema
     },
-    async ({ tabId, label, profileId }) => {
+    async ({ tabId, label, groupTitle, profileId }) => {
       try {
-        const result = await transport.sendCommand('attach_tab', { tabId, label }, 30000, profileId);
+        const result = await transport.sendCommand(
+          'attach_tab',
+          {
+            tabId,
+            label,
+            sessionId: mcpSessionId,
+            groupTitle: resolveGroupTitle(groupTitle)
+          },
+          30000,
+          profileId
+        );
         return jsonText(result);
       } catch (err) {
         return errorText(err);
@@ -208,15 +313,26 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_navigate',
-    'Navigate an existing Chrome tab to an HTTP/HTTPS URL (places tab in Antigravity Tab Group and shows indicator).',
+    'Navigate an existing Chrome tab to an HTTP/HTTPS URL (places tab in the session Tab Group).',
     {
       tabId: z.number().int(),
       url: z.string().url(),
+      groupTitle: z.string().optional().describe('Optional short Tab Group label for this chat/task'),
       profileId: profileIdSchema
     },
-    async ({ tabId, url, profileId }) => {
+    async ({ tabId, url, groupTitle, profileId }) => {
       try {
-        const result = await transport.sendCommand('navigate', { tabId, url }, 30000, profileId);
+        const result = await transport.sendCommand(
+          'navigate',
+          {
+            tabId,
+            url,
+            sessionId: mcpSessionId,
+            groupTitle: resolveGroupTitle(groupTitle)
+          },
+          30000,
+          profileId
+        );
         return jsonText(result);
       } catch (err) {
         return errorText(err);
@@ -250,9 +366,13 @@ export function createAntigravityChromeMcpServer(
       interactiveOnly: z.boolean().optional().describe('Only include interactive controls'),
       selector: z.string().optional().describe('Optional CSS selector to scope snapshot bounds'),
       maxNodes: z.number().int().min(10).max(400).optional(),
+      includeElements: z
+        .boolean()
+        .optional()
+        .describe('Include raw elements[] array with rects (default false; textTree already includes refs & coords)'),
       profileId: profileIdSchema
     },
-    async ({ tabId, interactiveOnly, selector, maxNodes, profileId }) => {
+    async ({ tabId, interactiveOnly, selector, maxNodes, includeElements, profileId }) => {
       try {
         const result = await transport.sendCommand(
           'snapshot',
@@ -260,7 +380,7 @@ export function createAntigravityChromeMcpServer(
           30000,
           profileId
         );
-        return jsonText(result);
+        return jsonText(formatSnapshotResult(result, includeElements ?? false));
       } catch (err) {
         return errorText(err);
       }
@@ -352,6 +472,37 @@ export function createAntigravityChromeMcpServer(
         const result = await transport.sendCommand(
           'hover',
           { tabId, ref, selector, x, y },
+          30000,
+          profileId
+        );
+        return jsonText(result);
+      } catch (err) {
+        return errorText(err);
+      }
+    }
+  );
+
+  server.tool(
+    'browser_drag',
+    'Press and drag smoothly from a source element/coordinates to a target element/coordinates.',
+    {
+      tabId: z.number().int(),
+      fromRef: z.string().optional().describe('Source element ref from browser_snapshot'),
+      fromSelector: z.string().optional().describe('Source CSS selector fallback'),
+      fromX: z.number().optional(),
+      fromY: z.number().optional(),
+      toRef: z.string().optional().describe('Destination element ref from browser_snapshot'),
+      toSelector: z.string().optional().describe('Destination CSS selector fallback'),
+      toX: z.number().optional(),
+      toY: z.number().optional(),
+      steps: z.number().int().min(2).max(40).optional().describe('Intermediate mouseMove steps (default 12)'),
+      profileId: profileIdSchema
+    },
+    async ({ tabId, fromRef, fromSelector, fromX, fromY, toRef, toSelector, toX, toY, steps, profileId }) => {
+      try {
+        const result = await transport.sendCommand(
+          'drag',
+          { tabId, fromRef, fromSelector, fromX, fromY, toRef, toSelector, toX, toY, steps },
           30000,
           profileId
         );
@@ -495,7 +646,7 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_batch',
-    'Execute a multi-step browser pipeline (navigate, wait, click, hover, type, press_key, scroll, select_option, snapshot) in a single turn. Aborts immediately if the user pauses or detaches the tab.',
+    'Execute a multi-step browser pipeline (navigate, wait, click, hover, drag, type, press_key, scroll, select_option, snapshot) in a single turn. Aborts immediately if the user clicks Stop or detaches the tab.',
     {
       tabId: z.number().int(),
       steps: z.array(batchStepSchema).min(1).max(30),
@@ -510,6 +661,55 @@ export function createAntigravityChromeMcpServer(
           90000,
           profileId
         );
+        return jsonText(formatBatchResult(result, steps));
+      } catch (err) {
+        return errorText(err);
+      }
+    }
+  );
+
+  server.tool(
+    'browser_resize_window',
+    'Resize the Chrome window hosting a controlled tab using a preset (mobile/tablet/desktop) or explicit width and height.',
+    {
+      tabId: z.number().int(),
+      preset: z.enum(['mobile', 'tablet', 'desktop']).optional(),
+      width: z.number().int().min(320).max(3840).optional(),
+      height: z.number().int().min(320).max(2400).optional(),
+      profileId: profileIdSchema
+    },
+    async ({ tabId, preset, width, height, profileId }) => {
+      try {
+        const result = await transport.sendCommand(
+          'resize_window',
+          { tabId, preset, width, height },
+          15000,
+          profileId
+        );
+        return jsonText(result);
+      } catch (err) {
+        return errorText(err);
+      }
+    }
+  );
+
+  server.tool(
+    'browser_get_page_text',
+    'Extract clean visible text from the page (prefers main/article landmarks when available; lighter on tokens than browser_snapshot for reading articles/docs).',
+    {
+      tabId: z.number().int(),
+      selector: z.string().optional().describe('Optional CSS selector to scope extracted text'),
+      maxChars: z.number().int().min(500).max(100000).optional().describe('Default 15000'),
+      profileId: profileIdSchema
+    },
+    async ({ tabId, selector, maxChars, profileId }) => {
+      try {
+        const result = await transport.sendCommand(
+          'get_page_text',
+          { tabId, selector, maxChars },
+          20000,
+          profileId
+        );
         return jsonText(result);
       } catch (err) {
         return errorText(err);
@@ -519,7 +719,7 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_request_human_takeover',
-    'Pause automation on a tab and ask the human user to complete login, 2FA, CAPTCHA, or payment. Blocks until the user clicks Done on the indicator bar.',
+    'Ask the human user to complete login, 2FA, CAPTCHA, or payment on a tab (non-blocking — user can interact with the page normally). Waits until the user clicks Done on the indicator bar.',
     {
       tabId: z.number().int(),
       reason: z.string().describe('Clear instruction displayed to the user on the indicator bar'),
@@ -531,7 +731,13 @@ export function createAntigravityChromeMcpServer(
         const waitSec = timeoutSec ?? 300;
         const result = await transport.sendCommand(
           'request_human_takeover',
-          { tabId, reason, timeoutMs: waitSec * 1000 },
+          {
+            tabId,
+            reason,
+            timeoutMs: waitSec * 1000,
+            sessionId: mcpSessionId,
+            groupTitle: sessionGroupTitle
+          },
           waitSec * 1000 + 15000,
           profileId
         );
@@ -590,18 +796,25 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_finish_task',
-    'Show a completion summary on the top indicator bar and optionally detach debugger/overlay from the controlled tab(s).',
+    'Mark controlled tab(s) finished (with brief confirmation banner & ✅ group prefix), detach, or close throwaway tabs.',
     {
       tabId: z.number().int().optional(),
       summary: z.string(),
       detach: z.boolean().optional(),
+      closeTabs: z.boolean().optional().describe('Close the controlled tab(s) when finished'),
       profileId: profileIdSchema
     },
-    async ({ tabId, summary, detach, profileId }) => {
+    async ({ tabId, summary, detach, closeTabs, profileId }) => {
       try {
         const result = await transport.sendCommand(
           'finish_task',
-          { tabId, summary, detach: detach ?? false },
+          {
+            tabId,
+            summary,
+            detach: detach ?? false,
+            closeTabs: closeTabs ?? false,
+            sessionId: mcpSessionId
+          },
           20000,
           profileId
         );
