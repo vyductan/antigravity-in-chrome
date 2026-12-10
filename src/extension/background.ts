@@ -781,6 +781,12 @@ async function stopTabExecution(tabId: number): Promise<void> {
   session.activity = '';
   session.note = null;
   session.lastActivityAt = Date.now();
+  const waiter = takeoverWaiters.get(tabId);
+  if (waiter) {
+    clearTimeout(waiter.timer);
+    takeoverWaiters.delete(tabId);
+    waiter.reject(new CodedError('ACTION_STOPPED', `Action on tab ${tabId} was stopped by user.`));
+  }
   await detachDebugger(tabId);
   await persistSessionState();
   await syncOverlayToTab(session);
@@ -1248,7 +1254,17 @@ async function executeTabAction(
         await sendPointerToTab(tabId, { kind: 'down', x: fromPt.x, y: fromPt.y, tag: 'Drag' });
         await Promise.all([
           dispatchDrag(tabId, fromPt, toPt, steps),
-          sendPointerToTab(tabId, { kind: 'move', x: toPt.x, y: toPt.y, tag: 'Drop' })
+          (async () => {
+            const dragMoveMs = await sendPointerToTab(tabId, {
+              kind: 'move',
+              x: toPt.x,
+              y: toPt.y,
+              tag: 'Drop'
+            });
+            if (dragMoveMs > 0) {
+              await new Promise((r) => setTimeout(r, Math.min(dragMoveMs, 400)));
+            }
+          })()
         ]);
         await sendPointerToTab(tabId, { kind: 'up', x: toPt.x, y: toPt.y, tag: 'Drop' });
         const now = Date.now();
@@ -1802,10 +1818,9 @@ async function executeBridgeCommand(req: BrowserCommandRequest): Promise<unknown
     if (typeof args.tabId === 'number') {
       targetIds = [args.tabId];
     } else if (sessionKey !== 'default') {
-      const sessionTabs = Array.from(sessions.values())
+      targetIds = Array.from(sessions.values())
         .filter((s) => s.sessionKey === sessionKey)
         .map((s) => s.tabId);
-      targetIds = sessionTabs.length > 0 ? sessionTabs : Array.from(sessions.keys());
     } else {
       targetIds = Array.from(sessions.keys());
     }
