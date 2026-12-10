@@ -18,7 +18,7 @@ fs.cpSync(srcPluginDir, dstPluginDir, { recursive: true });
 
 const mcpConfig = {
   mcpServers: {
-    'antigravity-in-chrome': {
+    chrome: {
       command: process.execPath,
       args: [mcpEntry]
     }
