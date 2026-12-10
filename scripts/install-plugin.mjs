@@ -5,7 +5,13 @@ import path from 'node:path';
 const rootDir = path.resolve(import.meta.dirname, '..');
 const srcPluginDir = path.join(rootDir, 'plugin');
 const mcpEntry = path.join(rootDir, 'dist', 'bridge', 'index.js');
-const dstPluginDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'antigravity-in-chrome');
+const dstPluginDir = path.join(
+  os.homedir(),
+  '.gemini',
+  'config',
+  'plugins',
+  'antigravity-in-chrome'
+);
 
 if (!fs.existsSync(mcpEntry)) {
   console.error(`Missing built MCP bridge entrypoint at: ${mcpEntry}`);
@@ -16,10 +22,14 @@ if (!fs.existsSync(mcpEntry)) {
 fs.mkdirSync(dstPluginDir, { recursive: true });
 fs.cpSync(srcPluginDir, dstPluginDir, { recursive: true });
 
+const nodeCommand =
+  ['/opt/homebrew/bin/node', '/usr/local/bin/node'].find((p) => fs.existsSync(p)) ||
+  process.execPath;
+
 const mcpConfig = {
   mcpServers: {
     chrome: {
-      command: process.execPath,
+      command: nodeCommand,
       args: [mcpEntry]
     }
   }
@@ -30,5 +40,5 @@ fs.writeFileSync(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`, 'utf8
 
 console.log(`Installed Antigravity plugin to: ${dstPluginDir}`);
 console.log(`Configured MCP server:`);
-console.log(`  command: ${process.execPath}`);
+console.log(`  command: ${nodeCommand}`);
 console.log(`  args:    [${mcpEntry}]`);

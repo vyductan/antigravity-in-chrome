@@ -5,10 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { WebSocket } from 'ws';
-import {
-  signRequestHeaders,
-  signWsConnectQuery
-} from '../dist/shared/index.js';
+import { signRequestHeaders, signWsConnectQuery } from '../dist/shared/index.js';
 import { loadOrCreateBridgeConfig } from '../dist/bridge/config.js';
 import { AntigravityHubClient, AntigravityHubServer } from '../dist/bridge/hub.js';
 
@@ -88,10 +85,15 @@ test('AntigravityHubServer security: origin check, HMAC auth, replay protection,
     const unauthRes = await fetch(`http://127.0.0.1:${port}/health`);
     assert.equal(unauthRes.status, 401);
 
-    // 3. Valid HMAC -> 200, and replay with same headers -> 401
+    // 3. Valid HMAC -> 200 (with diagnostics), and replay with same headers -> 401
     const signedHeaders = await signRequestHeaders(config.secret, 'GET', '/health', '');
     const okRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: signedHeaders });
     assert.equal(okRes.status, 200);
+    const healthJson = await okRes.json();
+    assert.equal(typeof healthJson.pid, 'number');
+    assert.equal(typeof healthJson.startedAt, 'number');
+    assert.ok(Array.isArray(healthJson.recentAuthFailures));
+    assert.ok(healthJson.recentAuthFailures.length >= 2);
     const replayRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: signedHeaders });
     assert.equal(replayRes.status, 401);
 
@@ -100,7 +102,9 @@ test('AntigravityHubServer security: origin check, HMAC auth, replay protection,
       () =>
         new Promise((_res, rej) => {
           const badWs = new WebSocket(`ws://127.0.0.1:${port}/ws?role=extension&profileId=agp_1`);
-          badWs.once('unexpected-response', (_req, res) => rej(new Error(`HTTP_${res.statusCode}`)));
+          badWs.once('unexpected-response', (_req, res) =>
+            rej(new Error(`HTTP_${res.statusCode}`))
+          );
           badWs.once('error', rej);
         }),
       /HTTP_401/

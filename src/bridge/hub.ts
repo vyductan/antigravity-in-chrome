@@ -67,7 +67,9 @@ function isDisallowedOriginOrFetchSite(req: http.IncomingMessage): {
   extensionId: string | null;
 } {
   const origin = req.headers.origin;
-  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '')
+    .trim()
+    .toLowerCase();
   const extensionId = extractChromeExtensionId(origin);
 
   if (origin && !extensionId) {
@@ -116,6 +118,13 @@ export class AntigravityHubServer implements BridgeTransport {
   private readonly pendingCommands = new Map<string, PendingCommand>();
   private readonly seenNonces = new Map<string, number>();
   private readonly recentLogs: ActivityLogEntry[] = [];
+  private readonly startedAt = Date.now();
+  private readonly recentAuthFailures: Array<{
+    timestamp: number;
+    status: number;
+    path: string;
+    reason: string;
+  }> = [];
   private defaultProfileId: string | null = null;
   private actualPort: number;
 
@@ -248,6 +257,19 @@ export class AntigravityHubServer implements BridgeTransport {
     this.recentLogs.push(full);
     if (this.recentLogs.length > MAX_LOGS) {
       this.recentLogs.splice(0, this.recentLogs.length - MAX_LOGS);
+    }
+  }
+
+  private recordAuthFailure(status: number, rawPath: string, reason: string): void {
+    const cleanPath = rawPath.split('?')[0] || '/';
+    this.recentAuthFailures.push({
+      timestamp: Date.now(),
+      status,
+      path: cleanPath,
+      reason
+    });
+    if (this.recentAuthFailures.length > 20) {
+      this.recentAuthFailures.splice(0, this.recentAuthFailures.length - 20);
     }
   }
 
@@ -511,6 +533,7 @@ export class AntigravityHubServer implements BridgeTransport {
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const check = isDisallowedOriginOrFetchSite(req);
     if (check.blocked) {
+      this.recordAuthFailure(403, req.url || '/', check.reason || 'Forbidden');
       res.writeHead(403, {
         'Content-Type': 'application/json',
         'Cross-Origin-Resource-Policy': 'same-origin'
@@ -548,6 +571,7 @@ export class AntigravityHubServer implements BridgeTransport {
 
     const authed = await this.verifyHttpHmac(req, requestPath, body);
     if (!authed) {
+      this.recordAuthFailure(401, requestPath, 'Invalid or missing HTTP HMAC');
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unauthorized' }));
       return;
@@ -561,6 +585,9 @@ export class AntigravityHubServer implements BridgeTransport {
       res.end(
         JSON.stringify({
           ok: true,
+          pid: process.pid,
+          entrypoint: process.argv[1] || '',
+          startedAt: this.startedAt,
           port: this.actualPort,
           extensionConnected: state.extensionConnected,
           profiles: state.profiles.map((p) => ({
@@ -569,7 +596,8 @@ export class AntigravityHubServer implements BridgeTransport {
             extensionId: p.extensionId,
             controlledTabCount: p.controlledTabCount,
             isDefault: p.isDefault
-          }))
+          })),
+          recentAuthFailures: [...this.recentAuthFailures]
         })
       );
       return;
@@ -606,6 +634,9 @@ export class AntigravityHubServer implements BridgeTransport {
     head: Buffer
   ): Promise<void> {
     const rejectSocket = (status: number, text: string) => {
+      if (status === 401 || status === 403) {
+        this.recordAuthFailure(status, req.url || '/ws', text);
+      }
       try {
         socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n\r\n`);
       } catch {
@@ -936,7 +967,11 @@ export class AntigravityHubClient implements BridgeTransport {
     });
   }
 
-  private async signedHttpJson<T>(method: 'GET' | 'POST', requestPath: string, body = ''): Promise<T> {
+  private async signedHttpJson<T>(
+    method: 'GET' | 'POST',
+    requestPath: string,
+    body = ''
+  ): Promise<T> {
     const headers = await signRequestHeaders(this.config.secret, method, requestPath, body);
     const res = await fetch(`http://${this.config.host}:${this.config.port}${requestPath}`, {
       method,

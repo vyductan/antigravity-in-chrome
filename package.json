@@ -17,8 +17,11 @@
     "build": "pnpm run build:bridge && pnpm run build:extension",
     "typecheck": "tsc -p tsconfig.bridge.json --noEmit && tsc -p tsconfig.extension.json --noEmit",
     "test": "pnpm run build:bridge && node --test test/*.test.mjs",
+    "check:invariants": "node scripts/check-invariants.mjs",
+    "check": "pnpm run typecheck && pnpm run build && pnpm test && pnpm run check:invariants",
     "setup": "node scripts/setup.mjs",
-    "install-plugin": "node scripts/install-plugin.mjs"
+    "install-plugin": "node scripts/install-plugin.mjs",
+    "prepare": "husky"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
@@ -30,11 +33,9 @@
     "@types/node": "^22.13.10",
     "@types/ws": "^8.18.0",
     "esbuild": "^0.25.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.7.0",
+    "prettier": "^3.10.2",
     "typescript": "^5.8.2"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild"
-    ]
   }
 }

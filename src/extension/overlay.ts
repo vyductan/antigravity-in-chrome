@@ -1,6 +1,7 @@
 import {
   computeCursorTrajectory,
   type IndicatorPosition,
+  type OverlayOutboundMessage,
   type TakeoverMode
 } from '../shared/index.js';
 
@@ -367,7 +368,8 @@ function reparentToTopLayer(host: HTMLElement): void {
   if (!host.isConnected) {
     targetParent.appendChild(host);
   }
-  const hasPopover = typeof (host as HTMLElement & { showPopover?: () => void }).showPopover === 'function';
+  const hasPopover =
+    typeof (host as HTMLElement & { showPopover?: () => void }).showPopover === 'function';
   if (hasPopover) {
     try {
       if (!host.matches(':popover-open')) {
@@ -558,7 +560,7 @@ class AntigravityOverlayController {
     this.bindEvents();
   }
 
-  private notifyRuntime(payload: Record<string, unknown>): void {
+  private notifyRuntime(payload: OverlayOutboundMessage): void {
     try {
       void chrome.runtime.sendMessage(payload).catch(() => {});
     } catch {
@@ -805,12 +807,10 @@ class AntigravityOverlayController {
       x: Math.round(ev.x),
       y: Math.round(ev.y)
     };
-    const from =
-      this.cursorPos ??
-      {
-        x: Math.min(Math.max(12, target.x - 56), Math.max(12, window.innerWidth - 12)),
-        y: Math.min(Math.max(12, target.y - 36), Math.max(12, window.innerHeight - 12))
-      };
+    const from = this.cursorPos ?? {
+      x: Math.min(Math.max(12, target.x - 56), Math.max(12, window.innerWidth - 12)),
+      y: Math.min(Math.max(12, target.y - 36), Math.max(12, window.innerHeight - 12))
+    };
 
     this.cursor.dataset.shown = 'true';
     if (ev.tag) {

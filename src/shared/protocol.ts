@@ -1,20 +1,7 @@
-export type TakeoverMode =
-  | 'hidden'
-  | 'idle'
-  | 'working'
-  | 'waiting_human'
-  | 'finished';
+export type TakeoverMode = 'hidden' | 'idle' | 'working' | 'waiting_human' | 'finished';
 
 export type TabGroupColor =
-  | 'blue'
-  | 'orange'
-  | 'purple'
-  | 'cyan'
-  | 'green'
-  | 'pink'
-  | 'red'
-  | 'yellow'
-  | 'grey';
+  'blue' | 'orange' | 'purple' | 'cyan' | 'green' | 'pink' | 'red' | 'yellow' | 'grey';
 
 export interface ControlledTabInfo {
   tabId: number;
@@ -131,12 +118,45 @@ export type BrowserCommandName =
 export type BatchStep =
   | { action: 'navigate'; url: string }
   | { action: 'wait'; ms?: number; text?: string; selector?: string; timeoutMs?: number }
-  | { action: 'click'; ref?: string; selector?: string; x?: number; y?: number; button?: 'left' | 'right' | 'middle'; clickCount?: number }
+  | {
+      action: 'click';
+      ref?: string;
+      selector?: string;
+      x?: number;
+      y?: number;
+      button?: 'left' | 'right' | 'middle';
+      clickCount?: number;
+    }
   | { action: 'hover'; ref?: string; selector?: string; x?: number; y?: number }
-  | { action: 'drag'; fromRef?: string; fromSelector?: string; fromX?: number; fromY?: number; toRef?: string; toSelector?: string; toX?: number; toY?: number; steps?: number }
-  | { action: 'type'; text: string; ref?: string; selector?: string; clear?: boolean; submit?: boolean; mode?: 'auto' | 'cdp' | 'react' }
+  | {
+      action: 'drag';
+      fromRef?: string;
+      fromSelector?: string;
+      fromX?: number;
+      fromY?: number;
+      toRef?: string;
+      toSelector?: string;
+      toX?: number;
+      toY?: number;
+      steps?: number;
+    }
+  | {
+      action: 'type';
+      text: string;
+      ref?: string;
+      selector?: string;
+      clear?: boolean;
+      submit?: boolean;
+      mode?: 'auto' | 'cdp' | 'react';
+    }
   | { action: 'press_key'; key: string; modifiers?: string[] }
-  | { action: 'scroll'; direction?: 'down' | 'up' | 'left' | 'right'; amount?: number; ref?: string; selector?: string }
+  | {
+      action: 'scroll';
+      direction?: 'down' | 'up' | 'left' | 'right';
+      amount?: number;
+      ref?: string;
+      selector?: string;
+    }
   | { action: 'select_option'; ref?: string; selector?: string; value?: string; label?: string }
   | { action: 'snapshot'; interactiveOnly?: boolean; selector?: string; maxNodes?: number };
 
@@ -177,3 +197,8 @@ export type WireMessage =
     }
   | { type: 'log.append'; entry: ActivityLogEntry }
   | { type: 'bridge.state'; state: BridgeStateSnapshot };
+
+export type OverlayOutboundMessage =
+  | { type: 'overlay.openSidePanel' }
+  | { type: 'overlay.setPosition'; position: IndicatorPosition }
+  | { type: 'overlay.event'; event: 'stopped' | 'resumed' | 'detached' };
