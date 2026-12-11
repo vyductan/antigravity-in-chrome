@@ -158,7 +158,15 @@ export type BatchStep =
       selector?: string;
     }
   | { action: 'select_option'; ref?: string; selector?: string; value?: string; label?: string }
-  | { action: 'snapshot'; interactiveOnly?: boolean; selector?: string; maxNodes?: number };
+  | {
+      action: 'snapshot';
+      interactiveOnly?: boolean;
+      selector?: string;
+      inViewportOnly?: boolean;
+      textFilter?: string;
+      maxNodes?: number;
+      includeElements?: boolean;
+    };
 
 export interface BrowserCommandRequest {
   id: string;

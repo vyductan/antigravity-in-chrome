@@ -9,8 +9,10 @@ import {
   computeCursorTrajectory,
   formatGroupTitleWithStatus,
   hmacSha256Hex,
+  matchesRequestPrefix,
   pickSessionGroupColor,
   prescreenUrl,
+  resolveSnapshotBoundsScale,
   resolveWindowSize,
   sanitizeGroupTitle,
   scrubSensitiveUrl,
@@ -20,7 +22,11 @@ import {
   verifyTimestampWindow
 } from '../dist/shared/index.js';
 import { loadOrCreateBridgeConfig, validateUploadFiles } from '../dist/bridge/config.js';
-import { formatSnapshotResult, formatStatusResult } from '../dist/bridge/mcp.js';
+import {
+  formatListTabsResult,
+  formatSnapshotResult,
+  formatStatusResult
+} from '../dist/bridge/mcp.js';
 
 test('HMAC signing, verification, tamper rejection, and timestamp expiry', async () => {
   const secret = 'test-secret-key-0123456789abcdef';
@@ -121,7 +127,10 @@ test('validateUploadFiles enforces staging dir confinement and blocks symlinks &
     assert.throws(() => validateUploadFiles([outsideFile], config), /staging directory/);
     assert.throws(() => validateUploadFiles([escapingSymlink], config), /staging directory/);
     assert.throws(() => validateUploadFiles([dotenvFile], config), /sensitive/);
-    assert.throws(() => validateUploadFiles([path.join(os.homedir(), '.ssh', 'id_rsa')], config), /sensitive/);
+    assert.throws(
+      () => validateUploadFiles([path.join(os.homedir(), '.ssh', 'id_rsa')], config),
+      /sensitive/
+    );
   } finally {
     if (prevEnv === undefined) delete process.env.AGY_CHROME_CONFIG_DIR;
     else process.env.AGY_CHROME_CONFIG_DIR = prevEnv;
@@ -221,11 +230,25 @@ test('group title sanitization, status prefixes, color cycling, and curved curso
   assert.equal(pickSessionGroupColor('blue', []), 'blue');
   assert.equal(pickSessionGroupColor('blue', ['blue']), 'cyan');
   assert.equal(
-    pickSessionGroupColor('blue', ['blue', 'cyan', 'purple', 'green', 'orange', 'pink', 'yellow', 'red', 'grey']),
+    pickSessionGroupColor('blue', [
+      'blue',
+      'cyan',
+      'purple',
+      'green',
+      'orange',
+      'pink',
+      'yellow',
+      'red',
+      'grey'
+    ]),
     'blue'
   );
 
-  const reduced = computeCursorTrajectory({ x: 10, y: 10 }, { x: 400, y: 300 }, { reducedMotion: true });
+  const reduced = computeCursorTrajectory(
+    { x: 10, y: 10 },
+    { x: 400, y: 300 },
+    { reducedMotion: true }
+  );
   assert.equal(reduced.durationMs, 0);
   assert.deepEqual(reduced.points, [{ x: 400, y: 300 }]);
 
@@ -248,7 +271,10 @@ test('group title sanitization, status prefixes, color cycling, and curved curso
 
   assert.deepEqual(resolveWindowSize({ preset: 'mobile' }), { width: 390, height: 844 });
   assert.deepEqual(resolveWindowSize({ preset: 'tablet' }), { width: 820, height: 1180 });
-  assert.deepEqual(resolveWindowSize({ preset: 'desktop', width: 1600 }), { width: 1600, height: 900 });
+  assert.deepEqual(resolveWindowSize({ preset: 'desktop', width: 1600 }), {
+    width: 1600,
+    height: 900
+  });
   assert.deepEqual(resolveWindowSize({ width: 100, height: 9999 }), { width: 320, height: 2400 });
   assert.throws(() => resolveWindowSize({}), /Provide a preset/);
 });
@@ -277,11 +303,154 @@ test('formatSnapshotResult and formatStatusResult trim MCP payloads and tool nam
   assert.equal(status.recentLogs.length, 15);
   assert.equal(status.recentLogs[0].id, '15');
 
-  const mcpSource = fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'bridge', 'mcp.ts'), 'utf8');
+  const mcpSource = fs.readFileSync(
+    path.join(import.meta.dirname, '..', 'src', 'bridge', 'mcp.ts'),
+    'utf8'
+  );
   const toolNames = [...mcpSource.matchAll(/server\.tool\(\s*'([^']+)'/g)].map((m) => m[1]);
   assert.ok(toolNames.length >= 20);
   for (const name of toolNames) {
     const fullToolName = `mcp_antigravity-in-chrome_chrome_${name}`;
-    assert.match(fullToolName, /^[a-zA-Z0-9_-]{1,64}$/, `Tool name exceeds 64 chars: ${fullToolName}`);
+    assert.match(
+      fullToolName,
+      /^[a-zA-Z0-9_-]{1,64}$/,
+      `Tool name exceeds 64 chars: ${fullToolName}`
+    );
   }
+});
+
+test('resolveSnapshotBoundsScale, snapshot scoping/filtering, matchesRequestPrefix, and formatListTabsResult', () => {
+  // DPR normalization
+  assert.equal(
+    resolveSnapshotBoundsScale({
+      devicePixelRatio: 2,
+      cssContentWidth: 1280,
+      rootBoundWidth: 2560
+    }),
+    2
+  );
+  assert.equal(
+    resolveSnapshotBoundsScale({
+      devicePixelRatio: 2,
+      cssContentWidth: 1280,
+      rootBoundWidth: 1280
+    }),
+    1
+  );
+  assert.equal(
+    resolveSnapshotBoundsScale({
+      devicePixelRatio: 1,
+      cssContentWidth: 1280,
+      rootBoundWidth: 1280
+    }),
+    1
+  );
+  assert.equal(resolveSnapshotBoundsScale({ devicePixelRatio: 2 }), 2);
+
+  // Scoped snapshot via allowedBackendNodeIds, inViewportOnly, and textFilter
+  const nodes = [
+    { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2', '5'] },
+    {
+      nodeId: '2',
+      role: { value: 'dialog' },
+      name: { value: 'Advisor Modal' },
+      childIds: ['3', '4'],
+      backendDOMNodeId: 20
+    },
+    {
+      nodeId: '3',
+      role: { value: 'button' },
+      name: { value: 'Save Settings' },
+      backendDOMNodeId: 21
+    },
+    { nodeId: '4', role: { value: 'StaticText' }, name: { value: 'Model Config' } },
+    {
+      nodeId: '5',
+      role: { value: 'button' },
+      name: { value: 'Outside Action' },
+      backendDOMNodeId: 30
+    }
+  ];
+  const rects = new Map([
+    [20, { x: 100, y: 50, width: 600, height: 400 }],
+    [21, { x: 150, y: 120, width: 120, height: 32 }],
+    [30, { x: 20, y: 1400, width: 120, height: 32 }]
+  ]);
+
+  const scoped = buildCompactAxSnapshot({
+    url: 'http://127.0.0.1:5185/',
+    title: 'Test',
+    viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0 },
+    nodes,
+    rectsByBackendId: rects,
+    allowedBackendNodeIds: new Set([20, 21])
+  });
+  assert.deepEqual(
+    scoped.elements.map((e) => e.name),
+    ['Advisor Modal', 'Save Settings', 'Model Config']
+  );
+
+  const inViewport = buildCompactAxSnapshot({
+    url: 'http://127.0.0.1:5185/',
+    title: 'Test',
+    viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0 },
+    nodes,
+    rectsByBackendId: rects,
+    inViewportOnly: true
+  });
+  assert.deepEqual(
+    inViewport.elements.map((e) => e.name),
+    ['Advisor Modal', 'Save Settings']
+  );
+
+  const byText = buildCompactAxSnapshot({
+    url: 'http://127.0.0.1:5185/',
+    title: 'Test',
+    viewport: { width: 1280, height: 800, scrollX: 0, scrollY: 0 },
+    nodes,
+    rectsByBackendId: rects,
+    textFilter: 'save'
+  });
+  assert.deepEqual(
+    byText.elements.map((e) => e.name),
+    ['Save Settings']
+  );
+
+  // Prefix matching for diagnostics
+  assert.equal(matchesRequestPrefix('http://127.0.0.1:5185/api/advisor/config?x=1', '/api/'), true);
+  assert.equal(matchesRequestPrefix('http://127.0.0.1:5185/assets/app.js', '/api/'), false);
+  assert.equal(
+    matchesRequestPrefix('http://127.0.0.1:5185/api/health', 'http://127.0.0.1:5185/api/'),
+    true
+  );
+  assert.equal(matchesRequestPrefix('not-a-valid-url/api/health', '/api/'), true);
+
+  // List tabs filtering preserves totalTabs
+  const filteredTabs = formatListTabsResult(
+    {
+      tabs: [
+        { tabId: 1, url: 'http://127.0.0.1:5185/', title: 'VN Portfolio', controlled: true },
+        { tabId: 2, url: 'https://google.com', title: 'Google', controlled: false },
+        { tabId: 3, url: 'http://localhost:5185/help', title: 'Help', controlled: false }
+      ]
+    },
+    { urlFilter: '5185', controlledOnly: true }
+  );
+  assert.equal(filteredTabs.totalTabs, 3);
+  assert.deepEqual(
+    filteredTabs.tabs.map((t) => t.tabId),
+    [1]
+  );
+
+  const byTitleOnly = formatListTabsResult(
+    {
+      tabs: [
+        { tabId: 1, url: 'http://127.0.0.1:5185/', title: 'VN Portfolio', controlled: true },
+        { tabId: 2, url: 'https://google.com', title: 'Google', controlled: false }
+      ]
+    },
+    { urlFilter: 'portfolio' }
+  );
+  assert.equal(byTitleOnly.tabs.length, 1);
+  assert.equal(byTitleOnly.tabs[0].tabId, 1);
 });

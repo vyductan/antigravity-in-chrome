@@ -201,6 +201,8 @@ export async function executeTabAction(
         return captureSnapshot(tabId, {
           interactiveOnly: Boolean(args.interactiveOnly),
           selector: typeof args.selector === 'string' ? args.selector : undefined,
+          inViewportOnly: Boolean(args.inViewportOnly),
+          textFilter: typeof args.textFilter === 'string' ? args.textFilter : undefined,
           maxNodes: typeof args.maxNodes === 'number' ? args.maxNodes : undefined
         });
       });
@@ -475,8 +477,8 @@ export async function executeTabAction(
         if (point) {
           await sendPointerToTab(tabId, { kind: 'move', x: point.x, y: point.y, tag: 'Scroll' });
         }
-        await dispatchScroll(tabId, dir, amount, point);
-        return { scrolled: true, tabId, direction: dir, amount };
+        const scrollRes = await dispatchScroll(tabId, dir, amount, point);
+        return { scrolled: true, tabId, direction: dir, amount, ...scrollRes };
       });
     }
 
@@ -531,7 +533,9 @@ export async function executeTabAction(
       await assertTabReady(tabId, expectedEpoch);
       await attachDebugger(tabId);
       const clear = Boolean(args.clear);
-      return { tabId, ...getDiagnostics(tabId, clear) };
+      const includeSuccessPrefix =
+        typeof args.includeSuccessPrefix === 'string' ? args.includeSuccessPrefix : undefined;
+      return { tabId, ...getDiagnostics(tabId, { clear, includeSuccessPrefix }) };
     }
 
     case 'evaluate': {

@@ -1,5 +1,7 @@
 import {
   buildCompactAxSnapshot,
+  matchesRequestPrefix,
+  resolveSnapshotBoundsScale,
   scrubSensitiveUrl,
   type CompactAxSnapshot,
   type DomRectBox,
@@ -23,10 +25,12 @@ export interface NetworkDiagnosticEntry {
 interface TabDiagnostics {
   console: ConsoleDiagnosticEntry[];
   network: NetworkDiagnosticEntry[];
+  recentRequests: NetworkDiagnosticEntry[];
   pendingRequests: Map<string, { url: string; method?: string }>;
 }
 
 const MAX_DIAG_ENTRIES = 100;
+const MAX_RECENT_REQUESTS = 150;
 
 const attachedTabs = new Set<number>();
 const tabRefMaps = new Map<number, Map<string, number>>();
@@ -38,6 +42,7 @@ function ensureDiag(tabId: number): TabDiagnostics {
     diag = {
       console: [],
       network: [],
+      recentRequests: [],
       pendingRequests: new Map()
     };
     tabDiagnostics.set(tabId, diag);
@@ -45,10 +50,10 @@ function ensureDiag(tabId: number): TabDiagnostics {
   return diag;
 }
 
-function pushLimited<T>(arr: T[], item: T): void {
+function pushLimited<T>(arr: T[], item: T, limit = MAX_DIAG_ENTRIES): void {
   arr.push(item);
-  if (arr.length > MAX_DIAG_ENTRIES) {
-    arr.splice(0, arr.length - MAX_DIAG_ENTRIES);
+  if (arr.length > limit) {
+    arr.splice(0, arr.length - limit);
   }
 }
 
@@ -94,13 +99,11 @@ export function handleDebuggerEvent(
 
   if (method === 'Runtime.exceptionThrown') {
     const details = params.exceptionDetails as
-      | { text?: string; exception?: { description?: string } }
-      | undefined;
-    const text = (
-      details?.exception?.description ||
-      details?.text ||
-      'Uncaught exception'
-    ).slice(0, 500);
+      { text?: string; exception?: { description?: string } } | undefined;
+    const text = (details?.exception?.description || details?.text || 'Uncaught exception').slice(
+      0,
+      500
+    );
     pushLimited(diag.console, { timestamp: Date.now(), level: 'exception', text });
     return;
   }
@@ -126,13 +129,17 @@ export function handleDebuggerEvent(
     const resp = params.response as { url?: string; status?: number } | undefined;
     const meta = diag.pendingRequests.get(reqId);
     diag.pendingRequests.delete(reqId);
-    if (resp && typeof resp.status === 'number' && resp.status >= 400) {
-      pushLimited(diag.network, {
+    if (resp && typeof resp.status === 'number') {
+      const entry: NetworkDiagnosticEntry = {
         timestamp: Date.now(),
         url: scrubSensitiveUrl(resp.url || meta?.url || ''),
         method: meta?.method,
         status: resp.status
-      });
+      };
+      pushLimited(diag.recentRequests, entry, MAX_RECENT_REQUESTS);
+      if (resp.status >= 400) {
+        pushLimited(diag.network, entry);
+      }
     }
     return;
   }
@@ -142,29 +149,47 @@ export function handleDebuggerEvent(
     const meta = diag.pendingRequests.get(reqId);
     diag.pendingRequests.delete(reqId);
     if (meta && !params.canceled) {
-      pushLimited(diag.network, {
+      const entry: NetworkDiagnosticEntry = {
         timestamp: Date.now(),
         url: meta.url,
         method: meta.method,
         errorText: String(params.errorText || 'Failed')
-      });
+      };
+      pushLimited(diag.network, entry);
+      pushLimited(diag.recentRequests, entry, MAX_RECENT_REQUESTS);
     }
   }
 }
 
 export function getDiagnostics(
   tabId: number,
-  clear = false
-): { console: ConsoleDiagnosticEntry[]; network: NetworkDiagnosticEntry[] } {
+  opts: boolean | { clear?: boolean; includeSuccessPrefix?: string } = false
+): {
+  console: ConsoleDiagnosticEntry[];
+  network: NetworkDiagnosticEntry[];
+  requests?: NetworkDiagnosticEntry[];
+} {
+  const clear = typeof opts === 'boolean' ? opts : Boolean(opts.clear);
+  const prefix = typeof opts === 'object' ? opts.includeSuccessPrefix?.trim() || '' : '';
   const diag = tabDiagnostics.get(tabId);
-  if (!diag) return { console: [], network: [] };
-  const result = {
+  if (!diag) {
+    return prefix ? { console: [], network: [], requests: [] } : { console: [], network: [] };
+  }
+  const result: {
+    console: ConsoleDiagnosticEntry[];
+    network: NetworkDiagnosticEntry[];
+    requests?: NetworkDiagnosticEntry[];
+  } = {
     console: [...diag.console],
     network: [...diag.network]
   };
+  if (prefix) {
+    result.requests = diag.recentRequests.filter((r) => matchesRequestPrefix(r.url, prefix));
+  }
   if (clear) {
     diag.console = [];
     diag.network = [];
+    diag.recentRequests = [];
   }
   return result;
 }
@@ -227,18 +252,57 @@ export async function detachDebugger(tabId: number): Promise<void> {
   }
 }
 
+interface CdpDomNode {
+  backendNodeId?: number;
+  children?: CdpDomNode[];
+  shadowRoots?: CdpDomNode[];
+  contentDocument?: CdpDomNode;
+}
+
+function collectDescendantBackendIds(node: CdpDomNode | undefined, out: Set<number>): void {
+  if (!node) return;
+  if (typeof node.backendNodeId === 'number' && node.backendNodeId > 0) {
+    out.add(node.backendNodeId);
+  }
+  for (const child of node.children ?? []) {
+    collectDescendantBackendIds(child, out);
+  }
+  for (const shadow of node.shadowRoots ?? []) {
+    collectDescendantBackendIds(shadow, out);
+  }
+  if (node.contentDocument) {
+    collectDescendantBackendIds(node.contentDocument, out);
+  }
+}
+
 export async function captureSnapshot(
   tabId: number,
-  options: { interactiveOnly?: boolean; selector?: string; maxNodes?: number } = {}
+  options: {
+    interactiveOnly?: boolean;
+    selector?: string;
+    maxNodes?: number;
+    inViewportOnly?: boolean;
+    textFilter?: string;
+  } = {}
 ): Promise<CompactAxSnapshot> {
   await attachDebugger(tabId);
 
   const tab = await chrome.tabs.get(tabId);
-  const [metricsRes, domSnapRes, axRes] = await Promise.all([
+  const [metricsRes, dprRes, domSnapRes, axRes] = await Promise.all([
     cdp<{
       cssLayoutViewport?: { clientWidth?: number; clientHeight?: number };
-      cssVisualViewport?: { pageX?: number; pageY?: number; clientWidth?: number; clientHeight?: number };
+      cssVisualViewport?: {
+        pageX?: number;
+        pageY?: number;
+        clientWidth?: number;
+        clientHeight?: number;
+      };
+      cssContentSize?: { width?: number; height?: number };
     }>(tabId, 'Page.getLayoutMetrics'),
+    cdp<{ result?: { value?: number } }>(tabId, 'Runtime.evaluate', {
+      expression: 'window.devicePixelRatio || 1',
+      returnByValue: true
+    }).catch(() => ({ result: { value: 1 } })),
     cdp<{
       documents?: Array<{
         nodes?: {
@@ -258,9 +322,7 @@ export async function captureSnapshot(
 
   const viewport = {
     width: Math.round(
-      metricsRes.cssVisualViewport?.clientWidth ||
-        metricsRes.cssLayoutViewport?.clientWidth ||
-        1280
+      metricsRes.cssVisualViewport?.clientWidth || metricsRes.cssLayoutViewport?.clientWidth || 1280
     ),
     height: Math.round(
       metricsRes.cssVisualViewport?.clientHeight ||
@@ -298,24 +360,51 @@ export async function captureSnapshot(
 
     const layoutIdx = doc.layout?.nodeIndex ?? [];
     const bounds = doc.layout?.bounds ?? [];
+    let rootBoundWidth: number | undefined;
+    for (let i = 0; i < layoutIdx.length; i++) {
+      const nodeIdx = layoutIdx[i];
+      const tag = (strings[nodeNames[nodeIdx] ?? -1] || '').toUpperCase();
+      const box = bounds[i];
+      if (
+        Array.isArray(box) &&
+        box.length >= 4 &&
+        box[2] > 0 &&
+        (tag === '#DOCUMENT' || tag === 'HTML' || tag === 'BODY')
+      ) {
+        rootBoundWidth = box[2];
+        break;
+      }
+    }
+    if (rootBoundWidth === undefined && bounds[0] && bounds[0][2] > 0) {
+      rootBoundWidth = bounds[0][2];
+    }
+    const boundsScale = resolveSnapshotBoundsScale({
+      devicePixelRatio: Number(dprRes.result?.value) || 1,
+      cssContentWidth: metricsRes.cssContentSize?.width || viewport.width,
+      rootBoundWidth
+    });
+
     for (let i = 0; i < layoutIdx.length; i++) {
       const nodeIdx = layoutIdx[i];
       const bId = backendIds[nodeIdx];
       const box = bounds[i];
       if (bId !== undefined && Array.isArray(box) && box.length >= 4 && box[2] > 0 && box[3] > 0) {
         rectsByBackendId.set(bId, {
-          x: box[0] - viewport.scrollX,
-          y: box[1] - viewport.scrollY,
-          width: box[2],
-          height: box[3]
+          x: box[0] / boundsScale - viewport.scrollX,
+          y: box[1] / boundsScale - viewport.scrollY,
+          width: box[2] / boundsScale,
+          height: box[3] / boundsScale
         });
       }
     }
   }
 
   let filterContainerRect: DomRectBox | undefined;
+  let allowedBackendNodeIds: Set<number> | undefined;
   if (options.selector?.trim()) {
-    const { root } = await cdp<{ root: { nodeId: number } }>(tabId, 'DOM.getDocument', { depth: 0 });
+    const { root } = await cdp<{ root: { nodeId: number } }>(tabId, 'DOM.getDocument', {
+      depth: 0
+    });
     const { nodeId } = await cdp<{ nodeId: number }>(tabId, 'DOM.querySelector', {
       nodeId: root.nodeId,
       selector: options.selector.trim()
@@ -323,9 +412,20 @@ export async function captureSnapshot(
     if (!nodeId) {
       throw new Error(`Selector "${options.selector}" did not match any element.`);
     }
+    const described = await cdp<{ node?: CdpDomNode }>(tabId, 'DOM.describeNode', {
+      nodeId,
+      depth: -1,
+      pierce: true
+    }).catch(() => ({ node: undefined }));
+    const collected = new Set<number>();
+    collectDescendantBackendIds(described.node, collected);
+    if (collected.size > 0) {
+      allowedBackendNodeIds = collected;
+    }
+
     const { model } = await cdp<{ model?: { content?: number[] } }>(tabId, 'DOM.getBoxModel', {
       nodeId
-    });
+    }).catch(() => ({ model: undefined }));
     if (model?.content && model.content.length >= 8) {
       const xs = [model.content[0], model.content[2], model.content[4], model.content[6]];
       const ys = [model.content[1], model.content[3], model.content[5], model.content[7]];
@@ -350,7 +450,10 @@ export async function captureSnapshot(
     rectsByBackendId,
     passwordBackendIds,
     filterContainerRect,
+    allowedBackendNodeIds,
     interactiveOnly: options.interactiveOnly ?? false,
+    inViewportOnly: options.inViewportOnly ?? false,
+    textFilter: options.textFilter,
     maxNodes: options.maxNodes ?? 200
   });
 
@@ -360,7 +463,12 @@ export async function captureSnapshot(
       refMap.set(el.ref, el.backendDOMNodeId);
     }
   }
-  tabRefMaps.set(tabId, refMap);
+  const hasFilter = Boolean(
+    options.selector?.trim() || options.textFilter?.trim() || options.inViewportOnly
+  );
+  if (refMap.size > 0 || !hasFilter) {
+    tabRefMaps.set(tabId, refMap);
+  }
 
   return snapshot;
 }
@@ -403,7 +511,9 @@ export async function resolveTarget(
   }
 
   if (target.selector?.trim()) {
-    const { root } = await cdp<{ root: { nodeId: number } }>(tabId, 'DOM.getDocument', { depth: 0 });
+    const { root } = await cdp<{ root: { nodeId: number } }>(tabId, 'DOM.getDocument', {
+      depth: 0
+    });
     const { nodeId } = await cdp<{ nodeId: number }>(tabId, 'DOM.querySelector', {
       nodeId: root.nodeId,
       selector: target.selector.trim()
@@ -713,8 +823,47 @@ export async function dispatchScroll(
   direction: 'down' | 'up' | 'left' | 'right',
   amount: number,
   point?: { x: number; y: number }
-): Promise<void> {
+): Promise<{ mode: 'window' | 'wheel'; scrollX?: number; scrollY?: number }> {
   await attachDebugger(tabId);
+  let deltaX = 0;
+  let deltaY = 0;
+  if (direction === 'down') deltaY = amount;
+  else if (direction === 'up') deltaY = -amount;
+  else if (direction === 'right') deltaX = amount;
+  else if (direction === 'left') deltaX = -amount;
+
+  if (!point) {
+    const winRes = await cdp<{
+      result?: {
+        value?: { moved?: boolean; docScrollable?: boolean; scrollX?: number; scrollY?: number };
+      };
+    }>(tabId, 'Runtime.evaluate', {
+      expression: `(() => {
+        const beforeX = window.scrollX;
+        const beforeY = window.scrollY;
+        const se = document.scrollingElement || document.documentElement;
+        const docScrollable =
+          (${deltaY} !== 0 && ((se?.scrollHeight || 0) > window.innerHeight + 2)) ||
+          (${deltaX} !== 0 && ((se?.scrollWidth || 0) > window.innerWidth + 2));
+        window.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: 'instant' });
+        const afterX = window.scrollX;
+        const afterY = window.scrollY;
+        return {
+          moved: afterX !== beforeX || afterY !== beforeY,
+          docScrollable,
+          scrollX: Math.round(afterX),
+          scrollY: Math.round(afterY)
+        };
+      })()`,
+      returnByValue: true
+    }).catch(() => ({ result: { value: undefined } }));
+
+    const val = winRes.result?.value;
+    if (val?.moved || val?.docScrollable) {
+      return { mode: 'window', scrollX: val.scrollX, scrollY: val.scrollY };
+    }
+  }
+
   let x = point?.x;
   let y = point?.y;
   if (x === undefined || y === undefined) {
@@ -725,13 +874,6 @@ export async function dispatchScroll(
     y = Math.round((metrics.cssLayoutViewport?.clientHeight || 800) / 2);
   }
 
-  let deltaX = 0;
-  let deltaY = 0;
-  if (direction === 'down') deltaY = amount;
-  else if (direction === 'up') deltaY = -amount;
-  else if (direction === 'right') deltaX = amount;
-  else if (direction === 'left') deltaX = -amount;
-
   await cdp(tabId, 'Input.dispatchMouseEvent', {
     type: 'mouseWheel',
     x,
@@ -739,6 +881,7 @@ export async function dispatchScroll(
     deltaX,
     deltaY
   });
+  return { mode: 'wheel' };
 }
 
 export async function selectOption(
@@ -759,24 +902,40 @@ export async function selectOption(
       result?: {
         value?: { ok: boolean; error?: string; selectedValue?: string; selectedLabel?: string };
       };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
     }>(tabId, 'Runtime.callFunctionOn', {
       objectId,
       arguments: [{ value: opts.value ?? null }, { value: opts.label ?? null }],
       functionDeclaration: `function(targetVal, targetLabel) {
-        const el = this;
-        if (!el || String(el.tagName || '').toUpperCase() !== 'SELECT') {
+        const el =
+          this && String(this.tagName || '').toUpperCase() === 'SELECT'
+            ? this
+            : this && typeof this.closest === 'function'
+              ? this.closest('select')
+              : null;
+        if (!el) {
           return { ok: false, error: 'Target element is not a <select>.' };
+        }
+        const hasVal = typeof targetVal === 'string';
+        const hasLabel = typeof targetLabel === 'string';
+        if (!hasVal && !hasLabel) {
+          return { ok: false, error: 'Provide value or label to select.' };
         }
         const options = Array.from(el.options || []);
         const match = options.find((opt) => {
-          if (targetVal !== null && opt.value === targetVal) return true;
-          if (targetLabel !== null && (opt.textContent || '').trim() === targetLabel.trim()) return true;
+          if (hasVal && opt.value === targetVal) return true;
+          if (hasLabel && (opt.textContent || '').trim() === targetLabel.trim()) return true;
           return false;
         });
         if (!match) {
           return { ok: false, error: 'Matching <option> not found in <select>.' };
         }
-        el.value = match.value;
+        const desc = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value');
+        if (desc && typeof desc.set === 'function') {
+          desc.set.call(el, match.value);
+        } else {
+          el.value = match.value;
+        }
         match.selected = true;
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -789,6 +948,13 @@ export async function selectOption(
       returnByValue: true
     });
 
+    if (res.exceptionDetails) {
+      throw new Error(
+        res.exceptionDetails.exception?.description ||
+          res.exceptionDetails.text ||
+          'Failed to select option.'
+      );
+    }
     const out = res.result?.value;
     if (!out?.ok) {
       throw new Error(out?.error || 'Failed to select option.');
@@ -824,7 +990,9 @@ export async function setFileInputFiles(
         if (attrs[i].toLowerCase() === 'type') inputType = attrs[i + 1].toLowerCase();
       }
       if (tag !== 'INPUT' || inputType !== 'file') {
-        throw new Error(`Target element is not <input type="file"> (got <${tag.toLowerCase()} type="${inputType}">).`);
+        throw new Error(
+          `Target element is not <input type="file"> (got <${tag.toLowerCase()} type="${inputType}">).`
+        );
       }
       await cdp(tabId, 'DOM.setFileInputFiles', {
         files,

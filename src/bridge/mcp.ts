@@ -97,6 +97,8 @@ const batchStepSchema = z.discriminatedUnion('action', [
     action: z.literal('snapshot'),
     interactiveOnly: z.boolean().optional(),
     selector: z.string().optional(),
+    inViewportOnly: z.boolean().optional(),
+    textFilter: z.string().optional(),
     maxNodes: z.number().int().min(10).max(400).optional(),
     includeElements: z.boolean().optional()
   })
@@ -111,13 +113,44 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * explicitly requests coordinates/DOM rects, keeping only `textTree` + summary fields.
  */
 export function formatSnapshotResult(raw: unknown, includeElements = false): unknown {
-  if (includeElements || !isRecord(raw) || !Array.isArray(raw.elements) || typeof raw.textTree !== 'string') {
+  if (
+    includeElements ||
+    !isRecord(raw) ||
+    !Array.isArray(raw.elements) ||
+    typeof raw.textTree !== 'string'
+  ) {
     return raw;
   }
   const { elements, ...rest } = raw;
   return {
     ...rest,
     elementCount: elements.length
+  };
+}
+
+/** Filter `browser_list_tabs` results by URL/title substring or controlled state while keeping totalTabs. */
+export function formatListTabsResult(
+  raw: unknown,
+  filters: { urlFilter?: string; controlledOnly?: boolean } = {}
+): unknown {
+  if (!isRecord(raw) || !Array.isArray(raw.tabs)) return raw;
+  const totalTabs = raw.tabs.length;
+  const needle = filters.urlFilter?.trim().toLowerCase() || '';
+  const controlledOnly = Boolean(filters.controlledOnly);
+  const tabs = raw.tabs.filter((tab) => {
+    if (!isRecord(tab)) return false;
+    if (controlledOnly && !tab.controlled) return false;
+    if (needle) {
+      const url = String(tab.url || '').toLowerCase();
+      const title = String(tab.title || '').toLowerCase();
+      if (!url.includes(needle) && !title.includes(needle)) return false;
+    }
+    return true;
+  });
+  return {
+    ...raw,
+    tabs,
+    totalTabs
   };
 }
 
@@ -144,7 +177,8 @@ function formatBatchResult(raw: unknown, steps: Array<z.infer<typeof batchStepSc
       if (!isRecord(entry) || entry.action !== 'snapshot' || entry.ok !== true) return entry;
       const idx = typeof entry.stepIndex === 'number' ? entry.stepIndex : -1;
       const reqStep = idx >= 0 && idx < steps.length ? steps[idx] : undefined;
-      const includeElements = reqStep?.action === 'snapshot' ? Boolean(reqStep.includeElements) : false;
+      const includeElements =
+        reqStep?.action === 'snapshot' ? Boolean(reqStep.includeElements) : false;
       return {
         ...entry,
         result: formatSnapshotResult(entry.result, includeElements)
@@ -178,7 +212,13 @@ export function createAntigravityChromeMcpServer(
     'browser_status',
     'Get connection status of all connected Chrome extension profiles, controlled tabs, and recent activity logs.',
     {
-      logLimit: z.number().int().min(0).max(200).optional().describe('Max recent activity logs to return (default 15)')
+      logLimit: z
+        .number()
+        .int()
+        .min(0)
+        .max(200)
+        .optional()
+        .describe('Max recent activity logs to return (default 15)')
     },
     async ({ logLimit }) => {
       try {
@@ -192,14 +232,22 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_list_tabs',
-    'List open Chrome tabs across connected profiles (or a specific profileId). Includes controlled state and groupId.',
+    'List open Chrome tabs across connected profiles (or a specific profileId). Supports optional URL/title and controlledOnly filters.',
     {
+      urlFilter: z
+        .string()
+        .optional()
+        .describe('Case-insensitive substring filter matched against tab URL or title'),
+      controlledOnly: z
+        .boolean()
+        .optional()
+        .describe('Only return tabs currently controlled by Antigravity'),
       profileId: profileIdSchema
     },
-    async ({ profileId }) => {
+    async ({ urlFilter, controlledOnly, profileId }) => {
       try {
         const result = await transport.sendCommand('list_tabs', {}, 30000, profileId);
-        return jsonText(result);
+        return jsonText(formatListTabsResult(result, { urlFilter, controlledOnly }));
       } catch (err) {
         return errorText(err);
       }
@@ -216,7 +264,9 @@ export function createAntigravityChromeMcpServer(
       newTab: z
         .boolean()
         .optional()
-        .describe('Force opening a brand-new tab instead of reusing an existing session tab (default false)'),
+        .describe(
+          'Force opening a brand-new tab instead of reusing an existing session tab (default false)'
+        ),
       groupTitle: z
         .string()
         .optional()
@@ -317,7 +367,10 @@ export function createAntigravityChromeMcpServer(
     {
       tabId: z.number().int(),
       url: z.string().url(),
-      groupTitle: z.string().optional().describe('Optional short Tab Group label for this chat/task'),
+      groupTitle: z
+        .string()
+        .optional()
+        .describe('Optional short Tab Group label for this chat/task'),
       profileId: profileIdSchema
     },
     async ({ tabId, url, groupTitle, profileId }) => {
@@ -364,19 +417,38 @@ export function createAntigravityChromeMcpServer(
     {
       tabId: z.number().int(),
       interactiveOnly: z.boolean().optional().describe('Only include interactive controls'),
-      selector: z.string().optional().describe('Optional CSS selector to scope snapshot bounds'),
+      selector: z.string().optional().describe('Optional CSS selector to scope snapshot subtree'),
+      inViewportOnly: z
+        .boolean()
+        .optional()
+        .describe('Only include elements currently intersecting the visible viewport'),
+      textFilter: z
+        .string()
+        .optional()
+        .describe('Case-insensitive substring filter matched against element name, value, or role'),
       maxNodes: z.number().int().min(10).max(400).optional(),
       includeElements: z
         .boolean()
         .optional()
-        .describe('Include raw elements[] array with rects (default false; textTree already includes refs & coords)'),
+        .describe(
+          'Include raw elements[] array with rects (default false; textTree already includes refs & coords)'
+        ),
       profileId: profileIdSchema
     },
-    async ({ tabId, interactiveOnly, selector, maxNodes, includeElements, profileId }) => {
+    async ({
+      tabId,
+      interactiveOnly,
+      selector,
+      inViewportOnly,
+      textFilter,
+      maxNodes,
+      includeElements,
+      profileId
+    }) => {
       try {
         const result = await transport.sendCommand(
           'snapshot',
-          { tabId, interactiveOnly, selector, maxNodes },
+          { tabId, interactiveOnly, selector, inViewportOnly, textFilter, maxNodes },
           30000,
           profileId
         );
@@ -495,10 +567,28 @@ export function createAntigravityChromeMcpServer(
       toSelector: z.string().optional().describe('Destination CSS selector fallback'),
       toX: z.number().optional(),
       toY: z.number().optional(),
-      steps: z.number().int().min(2).max(40).optional().describe('Intermediate mouseMove steps (default 12)'),
+      steps: z
+        .number()
+        .int()
+        .min(2)
+        .max(40)
+        .optional()
+        .describe('Intermediate mouseMove steps (default 12)'),
       profileId: profileIdSchema
     },
-    async ({ tabId, fromRef, fromSelector, fromX, fromY, toRef, toSelector, toX, toY, steps, profileId }) => {
+    async ({
+      tabId,
+      fromRef,
+      fromSelector,
+      fromX,
+      fromY,
+      toRef,
+      toSelector,
+      toX,
+      toY,
+      steps,
+      profileId
+    }) => {
       try {
         const result = await transport.sendCommand(
           'drag',
@@ -622,7 +712,10 @@ export function createAntigravityChromeMcpServer(
     `Attach file(s) inside "${config.uploadsDir}" directly to an <input type="file"> via CDP DOM.setFileInputFiles (Light DOM, Shadow DOM, same-origin iframes).`,
     {
       tabId: z.number().int(),
-      files: z.array(z.string()).min(1).describe('Local file paths inside the uploads staging directory'),
+      files: z
+        .array(z.string())
+        .min(1)
+        .describe('Local file paths inside the uploads staging directory'),
       ref: z.string().optional(),
       selector: z.string().optional(),
       index: z.number().int().optional(),
@@ -750,17 +843,23 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_diagnostics',
-    'Read recent console errors/logs and failed network requests (>=400 or network failures) captured on a controlled tab.',
+    'Read recent console errors/logs and failed network requests (>=400 or network failures) captured on a controlled tab, plus optional matching completed requests.',
     {
       tabId: z.number().int(),
       clear: z.boolean().optional().describe('Clear buffers after reading'),
+      includeSuccessPrefix: z
+        .string()
+        .optional()
+        .describe(
+          'Optional URL or pathname prefix (e.g. "/api/") to also return recent 2xx/3xx requests under requests[]'
+        ),
       profileId: profileIdSchema
     },
-    async ({ tabId, clear, profileId }) => {
+    async ({ tabId, clear, includeSuccessPrefix, profileId }) => {
       try {
         const result = await transport.sendCommand(
           'diagnostics',
-          { tabId, clear: clear ?? false },
+          { tabId, clear: clear ?? false, includeSuccessPrefix },
           15000,
           profileId
         );

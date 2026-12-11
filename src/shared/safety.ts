@@ -65,7 +65,10 @@ function isBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolea
 }
 
 export function isBlockedCloudMetadataOrZeroHost(rawHostname: string): boolean {
-  let host = String(rawHostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  let host = String(rawHostname || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, '');
   if (!host) return false;
 
   // Normalize numeric/hex/octal IPv4 forms via WHATWG URL parser (e.g. 2852039166 or 0xa9fea9fe)
@@ -222,4 +225,17 @@ export function normalizeBlocklist(entries: string[]): string[] {
     result.push(cleaned);
   }
   return result;
+}
+
+export function matchesRequestPrefix(url: string, prefix: string): boolean {
+  const clean = prefix.trim();
+  if (!clean) return true;
+  if (clean.startsWith('/')) {
+    try {
+      return new URL(url).pathname.startsWith(clean);
+    } catch {
+      return url.includes(clean);
+    }
+  }
+  return url.startsWith(clean) || url.includes(clean);
 }
