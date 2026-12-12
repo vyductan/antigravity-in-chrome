@@ -8,6 +8,7 @@ import { WebSocket } from 'ws';
 import { signRequestHeaders, signWsConnectQuery } from '../dist/shared/index.js';
 import { loadOrCreateBridgeConfig } from '../dist/bridge/config.js';
 import { AntigravityHubClient, AntigravityHubServer } from '../dist/bridge/hub.js';
+import { createTestMcpClient } from './helpers/mcp-test-client.mjs';
 
 function createTempHubEnv() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-chrome-hub-test-'));
@@ -290,6 +291,40 @@ test('Multi-profile routing, secondary HubClient multiplexing, and batch abort p
       () => client.sendCommand('batch', { tabId: 101, steps: [{ action: 'click', x: 10, y: 10 }] }),
       /Tab 101 stopped by user/
     );
+
+    // Extension log.append forwards runtime errors to state logs and GET /health recentErrors
+    extWork.send(
+      JSON.stringify({
+        type: 'log.append',
+        entry: {
+          id: 'err-1',
+          timestamp: Date.now(),
+          level: 'error',
+          message: 'overlay failure test',
+          tabId: 101,
+          command: 'overlay.keepAlive'
+        }
+      })
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    const hubState = await client.getState();
+    assert.ok(
+      hubState.recentLogs.some(
+        (entry) => entry.level === 'error' && entry.message.includes('overlay failure test')
+      )
+    );
+
+    const healthHeaders = await signRequestHeaders(config.secret, 'GET', '/health', '');
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: healthHeaders });
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.ok(
+      Array.isArray(healthJson.recentErrors) &&
+        healthJson.recentErrors.some(
+          (entry) => entry.level === 'error' && entry.message.includes('overlay failure test')
+        )
+    );
   } finally {
     await client.close();
     extWork.close();
@@ -298,5 +333,29 @@ test('Multi-profile routing, secondary HubClient multiplexing, and batch abort p
     delete process.env.AGY_CHROME_CONFIG_DIR;
     delete process.env.AGY_CHROME_PORT;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('browser_open_tab defaults active to false and honors explicit active=true', async () => {
+  const { client, calls, close } = await createTestMcpClient();
+
+  try {
+    await client.callTool({
+      name: 'browser_open_tab',
+      arguments: { url: 'https://example.com' }
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].command, 'open_tab');
+    assert.equal(calls[0].args.active, false);
+
+    await client.callTool({
+      name: 'browser_open_tab',
+      arguments: { url: 'https://example.com', active: true }
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].command, 'open_tab');
+    assert.equal(calls[1].args.active, true);
+  } finally {
+    await close();
   }
 });

@@ -209,4 +209,5 @@ export type WireMessage =
 export type OverlayOutboundMessage =
   | { type: 'overlay.openSidePanel' }
   | { type: 'overlay.setPosition'; position: IndicatorPosition }
-  | { type: 'overlay.event'; event: 'stopped' | 'resumed' | 'detached' };
+  | { type: 'overlay.event'; event: 'stopped' | 'resumed' | 'detached' }
+  | { type: 'overlay.error'; message: string; source?: string };

@@ -15,6 +15,7 @@ import { handleBridgeCommand } from './bg/actions.js';
 import {
   broadcastStatus,
   connectBridge,
+  reportRuntimeError,
   sendTakeoverEvent,
   setBridgeCommandHandler
 } from './bg/bridge.js';
@@ -43,6 +44,18 @@ import {
 } from './bg/state.js';
 
 setBridgeCommandHandler(handleBridgeCommand);
+
+self.addEventListener('error', (event) => {
+  const msg =
+    event.message || (event.error instanceof Error ? event.error.message : 'Service worker error');
+  reportRuntimeError(msg, undefined, 'service_worker');
+});
+
+self.addEventListener('unhandledrejection', (event) => {
+  const reason = event.reason;
+  const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled rejection');
+  reportRuntimeError(msg, undefined, 'service_worker');
+});
 
 // --- Top-level synchronous MV3 event registrations ---
 
@@ -230,6 +243,15 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     if (sender.tab?.windowId !== undefined) {
       void chrome.sidePanel.open({ windowId: sender.tab.windowId }).catch(() => {});
     }
+    return false;
+  }
+
+  if (msg.type === 'overlay.error') {
+    reportRuntimeError(
+      String(msg.message || 'Overlay error'),
+      sender.tab?.id,
+      typeof msg.source === 'string' ? msg.source : 'overlay'
+    );
     return false;
   }
 

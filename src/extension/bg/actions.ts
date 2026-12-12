@@ -703,7 +703,7 @@ export async function executeBridgeCommand(req: BrowserCommandRequest): Promise<
       throw new CodedError('URL_BLOCKED', check.reason || 'URL blocked.');
     }
 
-    const active = args.active !== false;
+    const active = args.active === true;
     const forceNewTab = args.newTab === true;
     const label =
       typeof args.label === 'string' && args.label.trim()
@@ -721,7 +721,7 @@ export async function executeBridgeCommand(req: BrowserCommandRequest): Promise<
       await withWorkingState(session, async () => {
         session.activity = label;
         await syncOverlayToTab(session);
-        await chrome.tabs.update(session.tabId, { url, active });
+        await chrome.tabs.update(session.tabId, active ? { url, active: true } : { url });
         await waitForTabLoadComplete(session.tabId);
         await attachDebugger(session.tabId);
       });

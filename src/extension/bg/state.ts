@@ -46,6 +46,7 @@ export interface ControlledSession {
   note?: string | null;
   lastDebuggerActivityAt: number;
   lastActivityAt: number;
+  restoreAutoDiscardable?: boolean;
 }
 
 export interface PersistedSessionRecord {
@@ -61,6 +62,7 @@ export interface PersistedSessionRecord {
   note?: string | null;
   lastDebuggerActivityAt: number;
   lastActivityAt?: number;
+  restoreAutoDiscardable?: boolean;
 }
 
 export class CodedError extends Error {
@@ -139,7 +141,8 @@ export async function persistSessionState(): Promise<void> {
     activity: s.activity,
     note: s.note ?? null,
     lastDebuggerActivityAt: s.lastDebuggerActivityAt,
-    lastActivityAt: s.lastActivityAt
+    lastActivityAt: s.lastActivityAt,
+    restoreAutoDiscardable: s.restoreAutoDiscardable
   }));
   await chrome.storage.session
     .set({
@@ -230,7 +233,8 @@ export async function loadStateFromStorage(): Promise<void> {
           activity: restoredMode === 'finished' ? rec.activity : '',
           note: null,
           lastDebuggerActivityAt: rec.lastDebuggerActivityAt || now,
-          lastActivityAt: rec.lastActivityAt || rec.lastDebuggerActivityAt || now
+          lastActivityAt: rec.lastActivityAt || rec.lastDebuggerActivityAt || now,
+          restoreAutoDiscardable: rec.restoreAutoDiscardable
         });
       }
     }

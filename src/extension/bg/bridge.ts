@@ -21,6 +21,27 @@ export function setBridgeCommandHandler(handler: BridgeCommandHandler): void {
   commandHandler = handler;
 }
 
+export function reportRuntimeError(message: string, tabId?: number, command?: string): void {
+  const trimmed = (message || 'Unknown error').trim().slice(0, 500);
+  addLocalLog('error', trimmed, tabId, command);
+  if (bgState.ws && bgState.ws.readyState === WebSocket.OPEN) {
+    bgState.ws.send(
+      JSON.stringify({
+        type: 'log.append',
+        entry: {
+          id: crypto.randomUUID(),
+          timestamp: Date.now(),
+          level: 'error',
+          message: trimmed,
+          tabId,
+          profileId: bgState.cachedSettings.profileId || undefined,
+          command
+        }
+      } satisfies WireMessage)
+    );
+  }
+}
+
 export function sendTakeoverEvent(
   tabId: number,
   grantEpoch: number,

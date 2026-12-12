@@ -1,4 +1,5 @@
 import {
+  canStartAudioKeepAlive,
   computeCursorTrajectory,
   type IndicatorPosition,
   type OverlayOutboundMessage,
@@ -568,6 +569,11 @@ class AntigravityOverlayController {
     }
   }
 
+  reportError(err: unknown, source: string): void {
+    const message = err instanceof Error ? err.message : String(err || 'Overlay error');
+    this.notifyRuntime({ type: 'overlay.error', message, source });
+  }
+
   private cancelCursorAnimations(): void {
     try {
       this.moveAnim?.cancel();
@@ -618,8 +624,12 @@ class AntigravityOverlayController {
 
   private startKeepAlive(): void {
     try {
+      const activation = navigator.userActivation;
+      if (!canStartAudioKeepAlive(activation)) {
+        return;
+      }
       if (this.keepAliveCtx) {
-        if (this.keepAliveCtx.state === 'suspended') {
+        if (this.keepAliveCtx.state === 'suspended' && activation?.isActive) {
           void this.keepAliveCtx.resume().catch(() => {});
         }
         return;
@@ -635,7 +645,8 @@ class AntigravityOverlayController {
       src.start();
       this.keepAliveCtx = ctx;
       this.keepAliveSrc = src;
-    } catch {
+    } catch (err) {
+      this.reportError(err, 'overlay.keepAlive');
       this.stopKeepAlive();
     }
   }
@@ -906,27 +917,32 @@ class AntigravityOverlayController {
       hidden?: boolean;
     };
 
-    if (msg.type === 'overlay.apply' && msg.state) {
-      controller.apply(msg.state);
+    try {
+      if (msg.type === 'overlay.apply' && msg.state) {
+        controller.apply(msg.state);
+        return false;
+      }
+      if (msg.type === 'overlay.captureHidden') {
+        controller.setCaptureHidden(Boolean(msg.hidden));
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => sendResponse({ ok: true }));
+        });
+        return true;
+      }
+      if (msg.type === 'overlay.pointer' && msg.pointer) {
+        const durationMs = controller.pointer(msg.pointer);
+        sendResponse({ ok: true, durationMs });
+        return false;
+      }
+      if (msg.type === 'overlay.dispose') {
+        controller.dispose();
+        delete g[OVERLAY_KEY];
+        return false;
+      }
+      return false;
+    } catch (err) {
+      controller.reportError(err, 'overlay.message');
       return false;
     }
-    if (msg.type === 'overlay.captureHidden') {
-      controller.setCaptureHidden(Boolean(msg.hidden));
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => sendResponse({ ok: true }));
-      });
-      return true;
-    }
-    if (msg.type === 'overlay.pointer' && msg.pointer) {
-      const durationMs = controller.pointer(msg.pointer);
-      sendResponse({ ok: true, durationMs });
-      return false;
-    }
-    if (msg.type === 'overlay.dispose') {
-      controller.dispose();
-      delete g[OVERLAY_KEY];
-      return false;
-    }
-    return false;
   });
 })();

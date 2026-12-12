@@ -597,7 +597,10 @@ export class AntigravityHubServer implements BridgeTransport {
             controlledTabCount: p.controlledTabCount,
             isDefault: p.isDefault
           })),
-          recentAuthFailures: [...this.recentAuthFailures]
+          recentAuthFailures: [...this.recentAuthFailures],
+          recentErrors: state.recentLogs
+            .filter((l) => l.level === 'error' || l.level === 'warn')
+            .slice(-10)
         })
       );
       return;
@@ -791,6 +794,29 @@ export class AntigravityHubServer implements BridgeTransport {
           message: `Tab ${msg.tabId}: user ${msg.event}`
         });
         this.broadcastState();
+        return;
+      }
+
+      if (msg.type === 'log.append' && meta.role === 'extension') {
+        const entry = msg.entry;
+        if (entry && typeof entry.message === 'string' && entry.message.trim()) {
+          const allowedLevels = new Set(['info', 'action', 'warn', 'error']);
+          const level =
+            typeof entry.level === 'string' && allowedLevels.has(entry.level)
+              ? (entry.level as ActivityLogEntry['level'])
+              : 'error';
+          this.appendLog({
+            level,
+            message: entry.message.trim().slice(0, 500),
+            tabId: typeof entry.tabId === 'number' ? entry.tabId : undefined,
+            profileId:
+              typeof entry.profileId === 'string' && entry.profileId
+                ? entry.profileId
+                : meta.profileId,
+            command: typeof entry.command === 'string' ? entry.command : undefined
+          });
+          this.broadcastState();
+        }
         return;
       }
 

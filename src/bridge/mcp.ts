@@ -256,10 +256,15 @@ export function createAntigravityChromeMcpServer(
 
   server.tool(
     'browser_open_tab',
-    'Open or reuse a controlled Chrome tab inside the session Tab Group and navigate to the URL. By default reuses an existing idle blank or same-origin tab in this session unless newTab=true.',
+    'Open or reuse a controlled Chrome tab inside the session Tab Group and navigate to the URL. Opens in the background by default (active=false) so it does not steal focus from the user, and reuses an existing idle blank or same-origin tab in this session unless newTab=true.',
     {
       url: z.string().url().describe('HTTP/HTTPS URL to open'),
-      active: z.boolean().optional().describe('Focus the tab (default true)'),
+      active: z
+        .boolean()
+        .optional()
+        .describe(
+          'Focus the tab (default false; opens in background to avoid interrupting the user)'
+        ),
       label: z.string().optional().describe('Short task status shown in the indicator bar'),
       newTab: z
         .boolean()
@@ -279,7 +284,7 @@ export function createAntigravityChromeMcpServer(
           'open_tab',
           {
             url,
-            active: active ?? true,
+            active: active ?? false,
             label,
             newTab: newTab ?? false,
             sessionId: mcpSessionId,

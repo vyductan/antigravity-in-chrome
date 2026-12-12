@@ -153,8 +153,10 @@ export function resolveWindowSize(opts: {
   preset?: WindowSizePreset;
 }): { width: number; height: number } {
   const base = opts.preset ? WINDOW_SIZE_PRESETS[opts.preset] : undefined;
-  const rawW = typeof opts.width === 'number' && Number.isFinite(opts.width) ? opts.width : base?.width;
-  const rawH = typeof opts.height === 'number' && Number.isFinite(opts.height) ? opts.height : base?.height;
+  const rawW =
+    typeof opts.width === 'number' && Number.isFinite(opts.width) ? opts.width : base?.width;
+  const rawH =
+    typeof opts.height === 'number' && Number.isFinite(opts.height) ? opts.height : base?.height;
 
   if (rawW === undefined || rawH === undefined) {
     throw new Error('Provide a preset ("mobile", "tablet", "desktop") or both width and height.');
@@ -164,4 +166,14 @@ export function resolveWindowSize(opts: {
     width: Math.max(320, Math.min(3840, Math.round(rawW))),
     height: Math.max(320, Math.min(2400, Math.round(rawH)))
   };
+}
+
+/**
+ * Only allow starting the silent Web Audio keep-alive after a user gesture on
+ * the document so Chrome does not emit autoplay warnings into extension errors.
+ */
+export function canStartAudioKeepAlive(
+  userActivation?: { hasBeenActive?: boolean } | null
+): boolean {
+  return userActivation?.hasBeenActive === true;
 }

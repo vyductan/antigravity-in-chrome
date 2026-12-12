@@ -113,6 +113,41 @@ function checkMcpKeySync() {
   return templateKeys[0];
 }
 
+function checkOverlayAutoplayGuard() {
+  const overlayPath = path.join(rootDir, 'src', 'extension', 'overlay.ts');
+  const overlaySrc = fs.readFileSync(overlayPath, 'utf8');
+  if (!overlaySrc.includes('AudioContext')) return;
+
+  assert.ok(
+    overlaySrc.includes('canStartAudioKeepAlive'),
+    'src/extension/overlay.ts must gate AudioContext with canStartAudioKeepAlive'
+  );
+  assert.ok(
+    overlaySrc.includes('navigator.userActivation'),
+    'src/extension/overlay.ts must check navigator.userActivation before AudioContext keep-alive'
+  );
+
+  const fnStart = overlaySrc.indexOf('startKeepAlive(');
+  assert.ok(fnStart >= 0, 'Could not locate startKeepAlive() in src/extension/overlay.ts');
+  const fnBody = overlaySrc.slice(fnStart);
+  const gateIdx = fnBody.indexOf('canStartAudioKeepAlive');
+  const newCtxMatch = fnBody.match(/\bnew\s+(?:Ctx|AudioContext)\b/);
+  assert.ok(
+    gateIdx >= 0 && newCtxMatch && newCtxMatch.index !== undefined && gateIdx < newCtxMatch.index,
+    'startKeepAlive() must check canStartAudioKeepAlive before instantiating AudioContext'
+  );
+}
+
+function checkGitignoreHygiene() {
+  const gitignorePath = path.join(rootDir, '.gitignore');
+  const lines = fs
+    .readFileSync(gitignorePath, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim());
+  assert.ok(lines.includes('dist/'), '.gitignore must ignore dist/');
+  assert.ok(lines.includes('local-secret.json'), '.gitignore must ignore local-secret.json');
+}
+
 async function checkMcpToolsSmoke(serverKey) {
   const bridgeEntry = path.join(rootDir, 'dist', 'bridge', 'index.js');
   assert.ok(fs.existsSync(bridgeEntry), 'Missing dist/bridge/index.js; run pnpm run build first');
@@ -202,8 +237,10 @@ async function checkMcpToolsSmoke(serverKey) {
 
 checkEnglishOnly();
 checkMv3Security();
+checkOverlayAutoplayGuard();
+checkGitignoreHygiene();
 const serverKey = checkMcpKeySync();
 const toolCount = await checkMcpToolsSmoke(serverKey);
 console.log(
-  `All invariants passed (English-only, MV3 CSP, serverKey=${serverKey}, MCP tools=${toolCount}).`
+  `All invariants passed (English-only, MV3 CSP, autoplay-guard, gitignore, serverKey=${serverKey}, MCP tools=${toolCount}).`
 );

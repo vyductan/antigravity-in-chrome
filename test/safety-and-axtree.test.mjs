@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import {
   buildAuthCanonical,
   buildCompactAxSnapshot,
+  canStartAudioKeepAlive,
   computeCursorTrajectory,
   formatGroupTitleWithStatus,
   hmacSha256Hex,
@@ -277,6 +278,11 @@ test('group title sanitization, status prefixes, color cycling, and curved curso
   });
   assert.deepEqual(resolveWindowSize({ width: 100, height: 9999 }), { width: 320, height: 2400 });
   assert.throws(() => resolveWindowSize({}), /Provide a preset/);
+
+  assert.equal(canStartAudioKeepAlive(undefined), false);
+  assert.equal(canStartAudioKeepAlive(null), false);
+  assert.equal(canStartAudioKeepAlive({ hasBeenActive: false }), false);
+  assert.equal(canStartAudioKeepAlive({ hasBeenActive: true }), true);
 });
 
 test('formatSnapshotResult and formatStatusResult trim MCP payloads and tool names stay within 64 chars', () => {

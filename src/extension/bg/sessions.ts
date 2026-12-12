@@ -336,10 +336,18 @@ export async function attachControlledTab(
     existing.groupColor = groupInfo.groupColor;
     existing.lastDebuggerActivityAt = now;
     existing.lastActivityAt = now;
+    if (tab.autoDiscardable !== false) {
+      await chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+    }
     await persistSessionState();
     await syncOverlayToTab(existing);
     await syncTabGroupPrefix(existing.groupId);
     return existing;
+  }
+
+  const restoreAutoDiscardable = tab.autoDiscardable !== false;
+  if (restoreAutoDiscardable) {
+    await chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
   }
 
   const session: ControlledSession = {
@@ -356,7 +364,8 @@ export async function attachControlledTab(
     activity: label,
     note: null,
     lastDebuggerActivityAt: now,
-    lastActivityAt: now
+    lastActivityAt: now,
+    restoreAutoDiscardable
   };
 
   sessions.set(tabId, session);
@@ -391,6 +400,10 @@ export async function detachControlledTab(
 
   if (opts.ungroup !== false) {
     await chrome.tabs.ungroup([tabId]).catch(() => {});
+  }
+
+  if (opts.disposeOverlay !== false && session?.restoreAutoDiscardable !== false) {
+    await chrome.tabs.update(tabId, { autoDiscardable: true }).catch(() => {});
   }
 
   if (prevGroupId !== undefined && prevGroupId >= 0) {
