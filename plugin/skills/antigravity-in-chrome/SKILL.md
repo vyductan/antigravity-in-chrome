@@ -20,6 +20,7 @@ Use `browser_*` tools to operate the user's live Chrome browser inside session-s
 3. **Act efficiently & batch multi-step flows**:
    - Chain predictable flows (`navigate` -> `wait` -> `click` -> `drag` -> `type` -> `snapshot`) into a single `browser_batch` call instead of one turn per step.
    - Respect `warning: "TAB_NOT_ACTIVE"` from `browser_click` when background-tab listeners ignore synthetic clicks.
+   - Run browser calls **sequentially per `tabId`** (never invoke `browser_batch` and `browser_screenshot` in parallel on the same tab — concurrent CDP commands can detach the debugger), and ensure the target tab is `active: true` before `scroll`, `hover`, or `click`.
 4. **Co-control, cleanup & handoff**:
    - Call `browser_request_human_takeover` for login, 2FA, CAPTCHA, or payment; avoid interrupting normal user interaction on non-gated pages.
    - End cleanly: remove throwaway tabs via `browser_close_tab` or `browser_finish_task(..., closeTabs: true)`, or mark completion with `browser_finish_task`.
