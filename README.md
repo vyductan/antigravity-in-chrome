@@ -5,7 +5,7 @@
 [![MCP](<https://img.shields.io/badge/Protocol-MCP%20(stdio)-06b6d4>)](https://modelcontextprotocol.io/)
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 
-Operate your live, signed-in Google Chrome browser from **Antigravity** — featuring a dedicated `Antigravity` Tab Group, glowing viewport border, non-blocking top indicator bar, smooth animated virtual cursor, and a hardened local HMAC-authenticated MCP bridge.
+Open-source **Claude in Chrome** alternative for **Google Antigravity** — a 100% local Chrome Manifest V3 extension and HMAC-authenticated MCP server for controlling your live, signed-in Google Chrome browser and localhost apps. Features session-named Tab Groups, a glowing viewport border, non-blocking indicator bar, smooth animated virtual cursor, and zero cloud relay or telemetry.
 
 ---
 
@@ -21,7 +21,7 @@ Operate your live, signed-in Google Chrome browser from **Antigravity** — feat
 
 - **Session-Named Tab Groups & Status Prefixes**: Every session gets its own color-cycled Chrome Tab Group (defaulting to `Antigravity` or a task-specific `groupTitle`) with live `⌛` (working), `🔔` (needs input), and `✅` (finished) title prefixes. Dragging a tab out of the group immediately revokes control.
 - **Auto-Hiding Overlay, Dock Toggle & Clean Screenshots**: The glowing viewport border, indicator pill (**"Antigravity is working"** with **Top ↔ Bottom** dock toggle and **Stop** / `×`), and active tab favicon badge appear only during active automation and automatically hide once idle (~2.2s debounce). `browser_screenshot` cleanly hides the overlay during capture so screenshots stay unobstructed.
-- **Background Tab Keep-Alive & Natural Curved Cursor**: Pointer moves follow a Fitts's Law curved trajectory with subtle overshoot and velocity-based arrow tilt (honoring `prefers-reduced-motion`). While active, a silent zero-gain `AudioContext` keeps background tabs responsive without Chrome timer throttling.
+- **Background Tab Keep-Alive & Natural Curved Cursor**: Pointer moves follow a Fitts's Law curved trajectory with subtle overshoot and velocity-based arrow tilt (honoring `prefers-reduced-motion`). Controlled tabs are protected from Chrome Memory Saver (`autoDiscardable: false`), paired with a user-activation-gated silent `AudioContext` keep-alive while active.
 - **Smart Tab Reuse & Idle Cleanup**: `browser_open_tab` opens in the background by default (`active: false`) without stealing focus from your current tab and reuses existing idle blank or same-origin session tabs (unless `newTab: true`); controlled tabs auto-detach after 30 minutes of inactivity, and the Side Panel provides **Detach All** / **Close All** bulk controls alongside `browser_finish_task(..., closeTabs: true)` and a global Stop shortcut (`Option + Shift + X` / `Alt + Shift + X`).
 - **Seamless Co-Control (No Mode Locking)**: You and Antigravity interact naturally on the same tab without a blocking shield or Pause/Resume switch. When manual login, 2FA, CAPTCHA, or payment is needed, `browser_request_human_takeover` surfaces **"Your turn"** with a **Done** button to resume.
 - **Multi-Profile Routing, `browser_batch` & Diagnostics**: Run multiple Chrome profiles simultaneously (`agp_xxxxxxxx` IDs), chain `navigate -> wait -> click -> type -> snapshot` in a single roundtrip, inspect console/network errors (`>= 400`), auto-detach `chrome.debugger` on idle (`30s`), and fall back to native React value setters on controlled inputs.
