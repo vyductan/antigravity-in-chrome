@@ -7,7 +7,11 @@ import { test } from 'node:test';
 import { WebSocket } from 'ws';
 import { signRequestHeaders, signWsConnectQuery } from '../dist/shared/index.js';
 import { loadOrCreateBridgeConfig } from '../dist/bridge/config.js';
-import { AntigravityHubClient, AntigravityHubServer } from '../dist/bridge/hub.js';
+import {
+  AntigravityHubClient,
+  AntigravityHubServer,
+  acquireBridgeTransport
+} from '../dist/bridge/hub.js';
 import { createTestMcpClient } from './helpers/mcp-test-client.mjs';
 
 function createTempHubEnv() {
@@ -357,5 +361,154 @@ test('browser_open_tab defaults active to false and honors explicit active=true'
     assert.equal(calls[1].args.active, true);
   } finally {
     await close();
+  }
+});
+
+test('AntigravityHubClient auto-reconnects after hub restart across concurrent commands', async () => {
+  const { tmpDir, config } = createTempHubEnv();
+  const hub1 = new AntigravityHubServer(config);
+  await hub1.start();
+  const port = hub1.getPort();
+  const clientConfig = { ...config, port };
+  const extId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  let ext1 = null;
+  let ext2 = null;
+  let hub2 = null;
+  const client = new AntigravityHubClient(clientConfig, {
+    reconnectBaseDelayMs: 50,
+    reconnectMaxDelayMs: 200
+  });
+
+  try {
+    ext1 = await connectMockExtension({
+      port,
+      secret: config.secret,
+      profileId: 'agp_reconn',
+      profileName: 'Reconnect',
+      origin: `chrome-extension://${extId}`,
+      onCommand: (ws, req) => {
+        ws.send(
+          JSON.stringify({
+            type: 'command.response',
+            response: {
+              id: req.id,
+              ok: true,
+              result: { hub: 'hub1', tabs: [{ tabId: 101 }] }
+            }
+          })
+        );
+      }
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    await client.connect();
+    const initial = await client.sendCommand('list_tabs', {});
+    assert.equal(initial.tabs.length, 1);
+    assert.equal(initial.tabs[0].tabId, 101);
+
+    ext1.close();
+    ext1 = null;
+    await hub1.close();
+    await new Promise((r) => setTimeout(r, 30));
+
+    hub2 = new AntigravityHubServer(clientConfig);
+    await hub2.start();
+    ext2 = await connectMockExtension({
+      port,
+      secret: config.secret,
+      profileId: 'agp_reconn',
+      profileName: 'Reconnect',
+      origin: `chrome-extension://${extId}`,
+      onCommand: (ws, req) => {
+        ws.send(
+          JSON.stringify({
+            type: 'command.response',
+            response: {
+              id: req.id,
+              ok: true,
+              result: { hub: 'hub2', command: req.command, tabs: [{ tabId: 202 }] }
+            }
+          })
+        );
+      }
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const [openRes, tabsRes] = await Promise.all([
+      client.sendCommand('open_tab', { url: 'https://example.com' }),
+      client.sendCommand('list_tabs', {})
+    ]);
+    assert.equal(openRes.hub, 'hub2');
+    assert.equal(openRes.command, 'open_tab');
+    assert.equal(tabsRes.tabs.length, 1);
+    assert.equal(tabsRes.tabs[0].tabId, 202);
+
+    await client.close();
+    await assert.rejects(() => client.sendCommand('list_tabs', {}), /closed/i);
+  } finally {
+    await client.close().catch(() => {});
+    if (ext1) ext1.close();
+    if (ext2) ext2.close();
+    if (hub2) await hub2.close().catch(() => {});
+    await hub1.close().catch(() => {});
+    delete process.env.AGY_CHROME_CONFIG_DIR;
+    delete process.env.AGY_CHROME_PORT;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('acquireBridgeTransport promotes secondary client to hub server when primary hub exits', async () => {
+  const { tmpDir, config } = createTempHubEnv();
+  const hub1 = new AntigravityHubServer(config);
+  await hub1.start();
+  const port = hub1.getPort();
+  const pinnedConfig = { ...config, port };
+  const extId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  let transport = null;
+  let ext2 = null;
+
+  try {
+    transport = await acquireBridgeTransport(pinnedConfig);
+    const initialState = await transport.getState();
+    assert.equal(initialState.extensionConnected, false);
+
+    await hub1.close();
+
+    const promotedState = await transport.getState();
+    assert.equal(promotedState.extensionConnected, false);
+
+    ext2 = await connectMockExtension({
+      port,
+      secret: config.secret,
+      profileId: 'agp_promoted',
+      profileName: 'Promoted',
+      origin: `chrome-extension://${extId}`,
+      onCommand: (ws, req) => {
+        ws.send(
+          JSON.stringify({
+            type: 'command.response',
+            response: {
+              id: req.id,
+              ok: true,
+              result: { echoedBy: 'agp_promoted', command: req.command }
+            }
+          })
+        );
+      }
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const openRes = await transport.sendCommand('open_tab', { url: 'https://example.com' });
+    assert.equal(openRes.echoedBy, 'agp_promoted');
+    assert.equal(openRes.command, 'open_tab');
+  } finally {
+    if (ext2) ext2.close();
+    if (transport) await transport.close().catch(() => {});
+    await hub1.close().catch(() => {});
+    delete process.env.AGY_CHROME_CONFIG_DIR;
+    delete process.env.AGY_CHROME_PORT;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -895,17 +895,126 @@ export class AntigravityHubServer implements BridgeTransport {
   }
 }
 
+export interface AntigravityHubClientOptions {
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
+  onReconnectError?: (err: Error) => Promise<boolean> | boolean;
+}
+
+function tagErrorCode<T extends Error>(err: T, code: string): T {
+  const errWithCode = err as T & { code?: string };
+  if (!errWithCode.code) {
+    errWithCode.code = code;
+  }
+  return err;
+}
+
+function getErrorCode(err: unknown): string {
+  if (!err || typeof err !== 'object') return '';
+  if ('code' in err && typeof err.code === 'string') {
+    return err.code;
+  }
+  const cause = 'cause' in err ? err.cause : undefined;
+  if (cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string') {
+    return cause.code;
+  }
+  return '';
+}
+
+function isHubUnreachableError(err: unknown): boolean {
+  const code = getErrorCode(err);
+  if (
+    code === 'HUB_CONNECT_FAILED' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ECONNRESET' ||
+    code === 'EPIPE'
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('Not connected to Antigravity in Chrome hub') ||
+    msg.includes('Bridge hub connection closed') ||
+    msg.includes('fetch failed')
+  );
+}
+
+function isPreDispatchHubError(err: unknown): boolean {
+  const code = getErrorCode(err);
+  return code === 'HUB_CONNECT_FAILED' || code === 'ECONNREFUSED';
+}
+
 export class AntigravityHubClient implements BridgeTransport {
   private ws: WebSocket | null = null;
+  private connectPromise: Promise<void> | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private closed = false;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly onReconnectError?: (err: Error) => Promise<boolean> | boolean;
   private readonly pending = new Map<
     string,
-    { resolve: (value: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+    {
+      socket: WebSocket;
+      resolve: (value: unknown) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    }
   >();
   private readonly clientProfileId = `mcp_${crypto.randomBytes(6).toString('hex')}`;
 
-  constructor(private readonly config: BridgeConfig) {}
+  constructor(
+    private readonly config: BridgeConfig,
+    options: AntigravityHubClientOptions = {}
+  ) {
+    this.reconnectBaseDelayMs = Math.max(10, options.reconnectBaseDelayMs ?? 250);
+    this.reconnectMaxDelayMs = Math.max(
+      this.reconnectBaseDelayMs,
+      options.reconnectMaxDelayMs ?? 5_000
+    );
+    this.onReconnectError = options.onReconnectError;
+  }
 
   async connect(): Promise<void> {
+    if (this.closed) {
+      throw new Error('Antigravity in Chrome hub client is closed');
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return;
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    this.connectPromise = this.openSocket().finally(() => {
+      this.connectPromise = null;
+    });
+    return this.connectPromise;
+  }
+
+  private async openSocket(): Promise<void> {
+    if (this.closed) {
+      throw new Error('Antigravity in Chrome hub client is closed');
+    }
+    if (this.ws && this.ws.readyState !== WebSocket.OPEN) {
+      const stale = this.ws;
+      this.ws = null;
+      try {
+        if (stale.readyState === WebSocket.CONNECTING) {
+          stale.terminate();
+        } else {
+          stale.close();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
     const ts = String(Date.now());
     const nonce = crypto.randomBytes(16).toString('hex');
     const sig = await signWsConnectQuery(this.config.secret, {
@@ -921,15 +1030,49 @@ export class AntigravityHubClient implements BridgeTransport {
     await new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(url);
       this.ws = socket;
+      let opened = false;
+      let settled = false;
 
       const onOpen = () => {
+        opened = true;
         socket.off('error', onError);
-        resolve();
+        // Prevent uncaught EventEmitter errors if the socket resets after opening.
+        socket.on('error', () => {});
+
+        if (this.closed) {
+          if (this.ws === socket) {
+            this.ws = null;
+          }
+          try {
+            socket.close();
+          } catch {
+            // ignore
+          }
+          if (!settled) {
+            settled = true;
+            reject(new Error('Antigravity in Chrome hub client is closed'));
+          }
+          return;
+        }
+
+        this.reconnectAttempts = 0;
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
       };
+
       const onError = (err: Error) => {
         socket.off('open', onOpen);
-        reject(err);
+        if (this.ws === socket) {
+          this.ws = null;
+        }
+        if (!settled) {
+          settled = true;
+          reject(tagErrorCode(err, 'HUB_CONNECT_FAILED'));
+        }
       };
+
       socket.once('open', onOpen);
       socket.once('error', onError);
 
@@ -942,7 +1085,7 @@ export class AntigravityHubClient implements BridgeTransport {
         }
         if (msg.type === 'command.response') {
           const entry = this.pending.get(msg.response.id);
-          if (!entry) return;
+          if (!entry || entry.socket !== socket) return;
           clearTimeout(entry.timer);
           this.pending.delete(msg.response.id);
           if (msg.response.ok) {
@@ -957,12 +1100,91 @@ export class AntigravityHubClient implements BridgeTransport {
 
       socket.on('close', () => {
         for (const [id, entry] of this.pending.entries()) {
+          if (entry.socket !== socket) continue;
           clearTimeout(entry.timer);
-          entry.reject(new Error('Bridge hub connection closed'));
           this.pending.delete(id);
+          entry.reject(new Error('Bridge hub connection closed'));
+        }
+        if (this.ws === socket) {
+          this.ws = null;
+        }
+        if (!settled) {
+          settled = true;
+          socket.off('open', onOpen);
+          socket.off('error', onError);
+          reject(
+            tagErrorCode(
+              new Error('Not connected to Antigravity in Chrome hub'),
+              'HUB_CONNECT_FAILED'
+            )
+          );
+          return;
+        }
+        if (opened && !this.closed) {
+          this.scheduleReconnect();
         }
       });
     });
+  }
+
+  private scheduleReconnect(): void {
+    if (
+      this.closed ||
+      this.reconnectTimer ||
+      this.connectPromise ||
+      this.ws?.readyState === WebSocket.OPEN
+    ) {
+      return;
+    }
+
+    const exp = Math.min(this.reconnectAttempts, 6);
+    const delayMs = Math.min(this.reconnectMaxDelayMs, this.reconnectBaseDelayMs * 2 ** exp);
+    this.reconnectAttempts += 1;
+
+    const timer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed) return;
+      void this.connect().catch(async (err: unknown) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        let handled = false;
+        if (this.onReconnectError && !this.closed) {
+          try {
+            handled = Boolean(await this.onReconnectError(error));
+          } catch {
+            handled = false;
+          }
+        }
+        if (!handled && !this.closed) {
+          this.scheduleReconnect();
+        }
+      });
+    }, delayMs);
+    timer.unref();
+    this.reconnectTimer = timer;
+  }
+
+  private async ensureConnected(): Promise<WebSocket> {
+    if (this.closed) {
+      throw new Error('Antigravity in Chrome hub client is closed');
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.ws;
+    }
+    try {
+      await this.connect();
+    } catch (err) {
+      if (err instanceof Error) {
+        throw tagErrorCode(err, 'HUB_CONNECT_FAILED');
+      }
+      throw tagErrorCode(new Error(String(err)), 'HUB_CONNECT_FAILED');
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw tagErrorCode(
+        new Error('Not connected to Antigravity in Chrome hub'),
+        'HUB_CONNECT_FAILED'
+      );
+    }
+    return this.ws;
   }
 
   async sendCommand(
@@ -971,9 +1193,7 @@ export class AntigravityHubClient implements BridgeTransport {
     timeoutMs = 30_000,
     profileId?: string
   ): Promise<unknown> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error('Not connected to Antigravity in Chrome hub');
-    }
+    const initialSocket = await this.ensureConnected();
     const id = crypto.randomUUID();
     const request: BrowserCommandRequest = {
       id,
@@ -982,14 +1202,50 @@ export class AntigravityHubClient implements BridgeTransport {
       ...(profileId ? { profileId } : {}),
       timeoutMs
     };
+    const payload = JSON.stringify({ type: 'command.request', request } satisfies WireMessage);
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Command "${command}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      this.ws!.send(JSON.stringify({ type: 'command.request', request } satisfies WireMessage));
+    return await new Promise((resolve, reject) => {
+      const dispatchOn = (activeSocket: WebSocket, canRetrySend: boolean) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`Command "${command}" timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        this.pending.set(id, { socket: activeSocket, resolve, reject, timer });
+
+        try {
+          if (activeSocket.readyState !== WebSocket.OPEN) {
+            throw tagErrorCode(
+              new Error('Not connected to Antigravity in Chrome hub'),
+              'HUB_CONNECT_FAILED'
+            );
+          }
+          activeSocket.send(payload);
+        } catch (err) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          if (!canRetrySend || this.closed) {
+            reject(
+              err instanceof Error
+                ? tagErrorCode(err, 'HUB_CONNECT_FAILED')
+                : tagErrorCode(new Error(String(err)), 'HUB_CONNECT_FAILED')
+            );
+            return;
+          }
+          void this.ensureConnected()
+            .then((freshSocket) => {
+              dispatchOn(freshSocket, false);
+            })
+            .catch((reconnectErr) => {
+              reject(
+                reconnectErr instanceof Error
+                  ? tagErrorCode(reconnectErr, 'HUB_CONNECT_FAILED')
+                  : tagErrorCode(new Error(String(reconnectErr)), 'HUB_CONNECT_FAILED')
+              );
+            });
+        }
+      };
+
+      dispatchOn(initialSocket, true);
     });
   }
 
@@ -1027,13 +1283,161 @@ export class AntigravityHubClient implements BridgeTransport {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      this.pending.delete(id);
+      entry.reject(new Error('Antigravity in Chrome hub client closed'));
+    }
     if (this.ws) {
+      const socket = this.ws;
+      this.ws = null;
       try {
-        this.ws.close();
+        if (socket.readyState === WebSocket.CONNECTING) {
+          socket.terminate();
+        } else {
+          socket.close();
+        }
       } catch {
         // ignore
       }
-      this.ws = null;
+    }
+  }
+}
+
+class ResilientBridgeTransport implements BridgeTransport {
+  private active: AntigravityHubServer | AntigravityHubClient;
+  private failoverPromise: Promise<void> | null = null;
+  private closed = false;
+
+  private constructor(
+    private readonly config: BridgeConfig,
+    client: AntigravityHubClient
+  ) {
+    this.active = client;
+  }
+
+  static async connect(config: BridgeConfig): Promise<ResilientBridgeTransport> {
+    let holder!: ResilientBridgeTransport;
+    const client = new AntigravityHubClient(config, {
+      onReconnectError: async (err) => {
+        if (!isHubUnreachableError(err)) {
+          return false;
+        }
+        await holder.recover();
+        return holder.active instanceof AntigravityHubServer;
+      }
+    });
+    holder = new ResilientBridgeTransport(config, client);
+    await client.connect();
+    return holder;
+  }
+
+  private async recover(): Promise<void> {
+    if (this.closed) {
+      throw new Error('Bridge transport closed');
+    }
+    if (this.active instanceof AntigravityHubServer) {
+      return;
+    }
+    if (this.failoverPromise) {
+      return this.failoverPromise;
+    }
+
+    this.failoverPromise = (async () => {
+      if (this.closed || this.active instanceof AntigravityHubServer) {
+        return;
+      }
+      const server = new AntigravityHubServer(this.config);
+      try {
+        await server.start();
+        if (this.closed) {
+          await server.close().catch(() => {});
+          return;
+        }
+        const prev = this.active;
+        this.active = server;
+        await prev.close().catch(() => {});
+      } catch (err) {
+        await server.close().catch(() => {});
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EADDRINUSE' && !this.closed && this.active instanceof AntigravityHubClient) {
+          await this.active.connect();
+          return;
+        }
+        throw err;
+      }
+    })().finally(() => {
+      this.failoverPromise = null;
+    });
+
+    return this.failoverPromise;
+  }
+
+  async sendCommand(
+    command: BrowserCommandName,
+    args: Record<string, unknown> = {},
+    timeoutMs = 30_000,
+    profileId?: string
+  ): Promise<unknown> {
+    try {
+      return await this.active.sendCommand(command, args, timeoutMs, profileId);
+    } catch (err) {
+      if (!this.closed && this.active instanceof AntigravityHubClient) {
+        if (isPreDispatchHubError(err)) {
+          await this.recover();
+          return await this.active.sendCommand(command, args, timeoutMs, profileId);
+        }
+        if (isHubUnreachableError(err)) {
+          void this.recover().catch(() => {});
+        }
+      }
+      throw err;
+    }
+  }
+
+  async getState(): Promise<BridgeStateSnapshot> {
+    try {
+      return await this.active.getState();
+    } catch (err) {
+      if (
+        !this.closed &&
+        this.active instanceof AntigravityHubClient &&
+        isHubUnreachableError(err)
+      ) {
+        await this.recover();
+        return await this.active.getState();
+      }
+      throw err;
+    }
+  }
+
+  async setDefaultProfile(profileId: string | null): Promise<BridgeStateSnapshot> {
+    try {
+      return await this.active.setDefaultProfile(profileId);
+    } catch (err) {
+      if (
+        !this.closed &&
+        this.active instanceof AntigravityHubClient &&
+        isHubUnreachableError(err)
+      ) {
+        await this.recover();
+        return await this.active.setDefaultProfile(profileId);
+      }
+      throw err;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    await this.active.close();
+    if (this.failoverPromise) {
+      await this.failoverPromise.catch(() => {});
+      await this.active.close().catch(() => {});
     }
   }
 }
@@ -1046,9 +1450,7 @@ export async function acquireBridgeTransport(config: BridgeConfig): Promise<Brid
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'EADDRINUSE' && config.port > 0) {
-      const client = new AntigravityHubClient(config);
-      await client.connect();
-      return client;
+      return await ResilientBridgeTransport.connect(config);
     }
     throw err;
   }
