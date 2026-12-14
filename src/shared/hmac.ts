@@ -94,13 +94,7 @@ export async function signWsConnectQuery(
     nonce: string;
   }
 ): Promise<string> {
-  const canonical = JSON.stringify([
-    'WS',
-    params.role,
-    params.profileId,
-    params.ts,
-    params.nonce
-  ]);
+  const canonical = JSON.stringify(['WS', params.role, params.profileId, params.ts, params.nonce]);
   return hmacSha256Hex(secret, canonical);
 }
 

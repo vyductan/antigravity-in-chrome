@@ -103,7 +103,7 @@ function samplePixel(nx, ny, size) {
 
   // Diagonal Antigravity blue -> indigo -> cyan gradient
   const gradT = clamp(nx * 0.65 + ny * 0.55 - 0.1, 0, 1);
-  let r = 37 + (99 - 37) * gradT;   // #2563eb -> #6366f1
+  let r = 37 + (99 - 37) * gradT; // #2563eb -> #6366f1
   let g = 99 + (102 - 99) * gradT;
   let b = 235 + (241 - 235) * gradT;
 
@@ -123,7 +123,7 @@ function samplePixel(nx, ny, size) {
   const strokeW = Math.max(1.15, size * 0.088);
   const dLeft = distToSegment(px, py, size * 0.5, size * 0.22, size * 0.27, size * 0.76);
   const dRight = distToSegment(px, py, size * 0.5, size * 0.22, size * 0.73, size * 0.76);
-  const dBar = distToSegment(px, py, size * 0.35, size * 0.60, size * 0.65, size * 0.60);
+  const dBar = distToSegment(px, py, size * 0.35, size * 0.6, size * 0.65, size * 0.6);
 
   // Small 4-point sparkle at upper-right
   const sx = px - size * 0.75;

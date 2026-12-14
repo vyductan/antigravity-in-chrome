@@ -3,18 +3,9 @@
   "compilerOptions": {
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "lib": [
-      "ES2023",
-      "DOM",
-      "DOM.Iterable"
-    ],
-    "types": [
-      "chrome"
-    ],
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["chrome"],
     "noEmit": true
   },
-  "include": [
-    "src/shared/**/*.ts",
-    "src/extension/**/*.ts"
-  ]
+  "include": ["src/shared/**/*.ts", "src/extension/**/*.ts"]
 }

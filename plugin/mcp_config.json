@@ -2,9 +2,7 @@
   "mcpServers": {
     "chrome": {
       "command": "node",
-      "args": [
-        "REPLACE_WITH_PATH_TO/dist/bridge/index.js"
-      ]
+      "args": ["REPLACE_WITH_PATH_TO/dist/bridge/index.js"]
     }
   }
 }

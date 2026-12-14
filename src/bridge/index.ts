@@ -1,11 +1,7 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { signRequestHeaders } from '../shared/index.js';
-import {
-  loadOrCreateBridgeConfig,
-  resetPinnedExtensionIds,
-  rotateBridgeSecret
-} from './config.js';
+import { loadOrCreateBridgeConfig, resetPinnedExtensionIds, rotateBridgeSecret } from './config.js';
 import { acquireBridgeTransport } from './hub.js';
 import { createAntigravityChromeMcpServer } from './mcp.js';
 
@@ -62,9 +58,7 @@ async function main(): Promise<void> {
   const transport = await acquireBridgeTransport(config);
 
   if (argv.includes('--daemon')) {
-    console.error(
-      `[antigravity-in-chrome] Hub daemon listening on ${config.host}:${config.port}`
-    );
+    console.error(`[antigravity-in-chrome] Hub daemon listening on ${config.host}:${config.port}`);
     const shutdown = async () => {
       await transport.close().catch(() => {});
       process.exit(0);

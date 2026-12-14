@@ -22,7 +22,9 @@ console.log(`- Upload staging dir:   ${config.uploadsDir}`);
 if (secretFilePath) {
   console.log(`- Extension secret:     ${secretFilePath}`);
 } else {
-  console.log('- Note: dist/extension/ not found; run "pnpm run build" then "pnpm run setup" again.');
+  console.log(
+    '- Note: dist/extension/ not found; run "pnpm run build" then "pnpm run setup" again.'
+  );
 }
 console.log('');
 console.log('Next step in Google Chrome:');

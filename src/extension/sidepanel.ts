@@ -338,7 +338,11 @@ reconnectBtn.addEventListener('click', async () => {
 });
 
 chrome.runtime.onMessage.addListener((message: unknown) => {
-  if (message && typeof message === 'object' && (message as { type?: string }).type === 'panel.refresh') {
+  if (
+    message &&
+    typeof message === 'object' &&
+    (message as { type?: string }).type === 'panel.refresh'
+  ) {
     void refreshState();
   }
   return false;
