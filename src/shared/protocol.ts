@@ -126,6 +126,7 @@ export type BatchStep =
       y?: number;
       button?: 'left' | 'right' | 'middle';
       clickCount?: number;
+      focus?: boolean;
     }
   | { action: 'hover'; ref?: string; selector?: string; x?: number; y?: number }
   | {

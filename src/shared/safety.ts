@@ -239,3 +239,15 @@ export function matchesRequestPrefix(url: string, prefix: string): boolean {
   }
   return url.startsWith(clean) || url.includes(clean);
 }
+
+const EXTENSION_DIAGNOSTIC_SOURCE_RX = /(?:chrome|moz|edge)-extension:\/\//i;
+
+export function isExtensionDiagnosticSource(entry: { text?: string; sourceUrl?: string }): boolean {
+  if (entry.sourceUrl && EXTENSION_DIAGNOSTIC_SOURCE_RX.test(entry.sourceUrl)) {
+    return true;
+  }
+  if (entry.text && EXTENSION_DIAGNOSTIC_SOURCE_RX.test(entry.text)) {
+    return true;
+  }
+  return false;
+}

@@ -10,6 +10,8 @@ import {
   computeCursorTrajectory,
   formatGroupTitleWithStatus,
   hmacSha256Hex,
+  isExtensionDiagnosticSource,
+  isSameNavigationUrl,
   matchesRequestPrefix,
   pickSessionGroupColor,
   prescreenUrl,
@@ -453,10 +455,67 @@ test('resolveSnapshotBoundsScale, snapshot scoping/filtering, matchesRequestPref
       tabs: [
         { tabId: 1, url: 'http://127.0.0.1:5185/', title: 'VN Portfolio', controlled: true },
         { tabId: 2, url: 'https://google.com', title: 'Google', controlled: false }
+      ],
+      profiles: [
+        {
+          profileId: 'agp_1',
+          profileName: 'Default',
+          connected: true,
+          isDefault: true,
+          status: { blocklist: ['checkout.stripe.com'] }
+        }
       ]
     },
     { urlFilter: 'portfolio' }
   );
   assert.equal(byTitleOnly.tabs.length, 1);
   assert.equal(byTitleOnly.tabs[0].tabId, 1);
+  assert.deepEqual(byTitleOnly.profiles, [
+    { profileId: 'agp_1', profileName: 'Default', connected: true, isDefault: true }
+  ]);
+});
+
+test('isSameNavigationUrl and isExtensionDiagnosticSource handle reload avoidance and third-party noise', () => {
+  assert.equal(
+    isSameNavigationUrl('http://localhost:8888/tools/deals', 'http://localhost:8888/tools/deals'),
+    true
+  );
+  assert.equal(isSameNavigationUrl('http://localhost:8888', 'http://localhost:8888/'), true);
+  assert.equal(
+    isSameNavigationUrl(
+      'http://localhost:8888/tools/deals?q=1',
+      'http://localhost:8888/tools/deals'
+    ),
+    false
+  );
+  assert.equal(
+    isSameNavigationUrl(
+      'http://localhost:8888/tools/deals#top',
+      'http://localhost:8888/tools/deals'
+    ),
+    false
+  );
+  assert.equal(isSameNavigationUrl(undefined, 'http://localhost:8888/tools/deals'), false);
+  assert.equal(isSameNavigationUrl('not-a-url', 'http://localhost:8888/tools/deals'), false);
+
+  assert.equal(
+    isExtensionDiagnosticSource({
+      sourceUrl: 'chrome-extension://jlmpjdjjbgclbocgajdjefcidcncaied/js/companion.bundle.js',
+      text: 'react-modal error'
+    }),
+    true
+  );
+  assert.equal(
+    isExtensionDiagnosticSource({
+      text: 'Error at moz-extension://abc/content.js:12:4'
+    }),
+    true
+  );
+  assert.equal(
+    isExtensionDiagnosticSource({
+      sourceUrl: 'http://localhost:8888/_next/static/chunks/app.js',
+      text: 'TypeError: Cannot read properties'
+    }),
+    false
+  );
 });

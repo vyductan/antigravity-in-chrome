@@ -1,4 +1,5 @@
 import {
+  isSameNavigationUrl,
   prescreenUrl,
   resolveFinishTaskTargets,
   resolveWindowSize,
@@ -112,17 +113,22 @@ export async function executeTabAction(
   switch (command) {
     case 'attach_tab': {
       const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : '';
+      const active = args.active === true;
       const session = await attachControlledTab(tabId, {
         label,
         initialMode: 'idle',
         sessionKey: sessionMeta?.sessionKey,
         groupTitle: sessionMeta?.groupTitle
       });
+      if (active) {
+        await chrome.tabs.update(tabId, { active: true });
+      }
       await attachDebugger(tabId);
       const tab = await chrome.tabs.get(tabId);
       return {
         attached: true,
         tabId,
+        active: Boolean(tab.active),
         groupId: session.groupId,
         groupTitle: session.groupTitle,
         grantEpoch: session.grantEpoch,
@@ -238,11 +244,18 @@ export async function executeTabAction(
         x: typeof args.x === 'number' ? args.x : undefined,
         y: typeof args.y === 'number' ? args.y : undefined
       });
+      const focus = args.focus === true;
       const label = args.ref ? `Clicking [${args.ref}]…` : 'Clicking element…';
       const button = args.button === 'right' || args.button === 'middle' ? args.button : 'left';
       const clickCount = typeof args.clickCount === 'number' ? args.clickCount : 1;
 
       return withWorkingState(session, async () => {
+        if (focus) {
+          const preTab = await chrome.tabs.get(tabId);
+          if (!preTab.active) {
+            await chrome.tabs.update(tabId, { active: true });
+          }
+        }
         await animatePointerAndRun(session, label, point, 'Click', true, async () => {
           await dispatchClick(tabId, point.x, point.y, button, clickCount);
         });
@@ -258,7 +271,7 @@ export async function executeTabAction(
             ? {}
             : {
                 warning:
-                  'TAB_NOT_ACTIVE: Tab is in the background; mouse clicks may not trigger page handlers until focused.'
+                  'TAB_NOT_ACTIVE: Tab is in the background; mouse clicks may not trigger page handlers until focused. Retry browser_click with focus: true.'
               })
         };
       });
@@ -535,7 +548,11 @@ export async function executeTabAction(
       const clear = Boolean(args.clear);
       const includeSuccessPrefix =
         typeof args.includeSuccessPrefix === 'string' ? args.includeSuccessPrefix : undefined;
-      return { tabId, ...getDiagnostics(tabId, { clear, includeSuccessPrefix }) };
+      const includeExtensionErrors = Boolean(args.includeExtensionErrors);
+      return {
+        tabId,
+        ...getDiagnostics(tabId, { clear, includeSuccessPrefix, includeExtensionErrors })
+      };
     }
 
     case 'evaluate': {
@@ -704,6 +721,7 @@ export async function executeBridgeCommand(req: BrowserCommandRequest): Promise<
     }
 
     const active = args.active === true;
+    const reload = args.reload === true;
     const forceNewTab = args.newTab === true;
     const label =
       typeof args.label === 'string' && args.label.trim()
@@ -712,6 +730,8 @@ export async function executeBridgeCommand(req: BrowserCommandRequest): Promise<
 
     const reusable = forceNewTab ? null : await findReusableTabForOpen(url, sessionKey);
     if (reusable) {
+      const currentTab = await chrome.tabs.get(reusable.tabId);
+      const skipReload = !reload && isSameNavigationUrl(currentTab.url, url);
       const session = await attachControlledTab(reusable.tabId, {
         label,
         initialMode: 'working',
@@ -721,8 +741,14 @@ export async function executeBridgeCommand(req: BrowserCommandRequest): Promise<
       await withWorkingState(session, async () => {
         session.activity = label;
         await syncOverlayToTab(session);
-        await chrome.tabs.update(session.tabId, active ? { url, active: true } : { url });
-        await waitForTabLoadComplete(session.tabId);
+        if (skipReload) {
+          if (active && !currentTab.active) {
+            await chrome.tabs.update(session.tabId, { active: true });
+          }
+        } else {
+          await chrome.tabs.update(session.tabId, active ? { url, active: true } : { url });
+          await waitForTabLoadComplete(session.tabId);
+        }
         await attachDebugger(session.tabId);
       });
       const updated = await chrome.tabs.get(session.tabId);
@@ -734,7 +760,8 @@ export async function executeBridgeCommand(req: BrowserCommandRequest): Promise<
         grantEpoch: session.grantEpoch,
         url: scrubSensitiveUrl(updated.url || url),
         title: updated.title || '',
-        reused: true
+        reused: true,
+        reloaded: !skipReload
       };
     }
 

@@ -44,7 +44,8 @@ const batchStepSchema = z.discriminatedUnion('action', [
     x: z.number().optional(),
     y: z.number().optional(),
     button: z.enum(['left', 'right', 'middle']).optional(),
-    clickCount: z.number().int().min(1).max(3).optional()
+    clickCount: z.number().int().min(1).max(3).optional(),
+    focus: z.boolean().optional()
   }),
   z.object({
     action: z.literal('hover'),
@@ -147,9 +148,22 @@ export function formatListTabsResult(
     }
     return true;
   });
+  const profiles = Array.isArray(raw.profiles)
+    ? raw.profiles.map((p) =>
+        isRecord(p)
+          ? {
+              profileId: p.profileId,
+              profileName: p.profileName,
+              connected: p.connected,
+              ...(typeof p.isDefault === 'boolean' ? { isDefault: p.isDefault } : {})
+            }
+          : p
+      )
+    : raw.profiles;
   return {
     ...raw,
     tabs,
+    ...(profiles !== undefined ? { profiles } : {}),
     totalTabs
   };
 }
@@ -265,6 +279,10 @@ export function createAntigravityChromeMcpServer(
         .describe(
           'Focus the tab (default false; opens in background to avoid interrupting the user)'
         ),
+      reload: z
+        .boolean()
+        .optional()
+        .describe('Force reload even when reusing a tab already on the exact URL (default false)'),
       label: z.string().optional().describe('Short task status shown in the indicator bar'),
       newTab: z
         .boolean()
@@ -278,13 +296,14 @@ export function createAntigravityChromeMcpServer(
         .describe('Short Tab Group label for this chat/task (e.g. "Docs Check", "Checkout Fix")'),
       profileId: profileIdSchema
     },
-    async ({ url, active, label, newTab, groupTitle, profileId }) => {
+    async ({ url, active, reload, label, newTab, groupTitle, profileId }) => {
       try {
         const result = await transport.sendCommand(
           'open_tab',
           {
             url,
             active: active ?? false,
+            reload: reload ?? false,
             label,
             newTab: newTab ?? false,
             sessionId: mcpSessionId,
@@ -305,6 +324,7 @@ export function createAntigravityChromeMcpServer(
     'Attach Antigravity control to an existing Chrome tab (adds it to the session Tab Group).',
     {
       tabId: z.number().int().describe('Existing Chrome tabId'),
+      active: z.boolean().optional().describe('Focus the tab when attaching (default false)'),
       label: z.string().optional().describe('Optional initial activity label'),
       groupTitle: z
         .string()
@@ -312,12 +332,13 @@ export function createAntigravityChromeMcpServer(
         .describe('Short Tab Group label for this chat/task (e.g. "GitHub PR", "Billing QA")'),
       profileId: profileIdSchema
     },
-    async ({ tabId, label, groupTitle, profileId }) => {
+    async ({ tabId, active, label, groupTitle, profileId }) => {
       try {
         const result = await transport.sendCommand(
           'attach_tab',
           {
             tabId,
+            active: active ?? false,
             label,
             sessionId: mcpSessionId,
             groupTitle: resolveGroupTitle(groupTitle)
@@ -516,13 +537,17 @@ export function createAntigravityChromeMcpServer(
       y: z.number().optional(),
       button: z.enum(['left', 'right', 'middle']).optional(),
       clickCount: z.number().int().min(1).max(3).optional(),
+      focus: z
+        .boolean()
+        .optional()
+        .describe('Focus the tab before clicking without reloading (useful after TAB_NOT_ACTIVE)'),
       profileId: profileIdSchema
     },
-    async ({ tabId, ref, selector, x, y, button, clickCount, profileId }) => {
+    async ({ tabId, ref, selector, x, y, button, clickCount, focus, profileId }) => {
       try {
         const result = await transport.sendCommand(
           'click',
-          { tabId, ref, selector, x, y, button, clickCount },
+          { tabId, ref, selector, x, y, button, clickCount, focus: focus ?? false },
           30000,
           profileId
         );
@@ -858,13 +883,24 @@ export function createAntigravityChromeMcpServer(
         .describe(
           'Optional URL or pathname prefix (e.g. "/api/") to also return recent 2xx/3xx requests under requests[]'
         ),
+      includeExtensionErrors: z
+        .boolean()
+        .optional()
+        .describe(
+          'Include console/exception entries from chrome-extension:// scripts (default false)'
+        ),
       profileId: profileIdSchema
     },
-    async ({ tabId, clear, includeSuccessPrefix, profileId }) => {
+    async ({ tabId, clear, includeSuccessPrefix, includeExtensionErrors, profileId }) => {
       try {
         const result = await transport.sendCommand(
           'diagnostics',
-          { tabId, clear: clear ?? false, includeSuccessPrefix },
+          {
+            tabId,
+            clear: clear ?? false,
+            includeSuccessPrefix,
+            includeExtensionErrors: includeExtensionErrors ?? false
+          },
           15000,
           profileId
         );

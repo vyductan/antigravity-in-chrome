@@ -1,5 +1,6 @@
 import {
   buildCompactAxSnapshot,
+  isExtensionDiagnosticSource,
   matchesRequestPrefix,
   resolveSnapshotBoundsScale,
   scrubSensitiveUrl,
@@ -12,6 +13,7 @@ export interface ConsoleDiagnosticEntry {
   timestamp: number;
   level: string;
   text: string;
+  sourceUrl?: string;
 }
 
 export interface NetworkDiagnosticEntry {
@@ -83,6 +85,12 @@ export function handleDebuggerEvent(
     const level = String(params.type || 'log');
     if (level !== 'error' && level !== 'warning' && level !== 'assert') return;
     const args = Array.isArray(params.args) ? params.args : [];
+    const stackTrace = params.stackTrace as { callFrames?: Array<{ url?: string }> } | undefined;
+    const rawSourceUrl = stackTrace?.callFrames?.[0]?.url;
+    const sourceUrl =
+      typeof rawSourceUrl === 'string' && rawSourceUrl
+        ? scrubSensitiveUrl(rawSourceUrl)
+        : undefined;
     const text = args
       .map((a: unknown) => {
         if (!a || typeof a !== 'object') return '';
@@ -93,18 +101,39 @@ export function handleDebuggerEvent(
       .filter(Boolean)
       .join(' ')
       .slice(0, 500);
-    pushLimited(diag.console, { timestamp: Date.now(), level, text });
+    pushLimited(diag.console, {
+      timestamp: Date.now(),
+      level,
+      text,
+      ...(sourceUrl ? { sourceUrl } : {})
+    });
     return;
   }
 
   if (method === 'Runtime.exceptionThrown') {
     const details = params.exceptionDetails as
-      { text?: string; exception?: { description?: string } } | undefined;
+      | {
+          text?: string;
+          url?: string;
+          exception?: { description?: string };
+          stackTrace?: { callFrames?: Array<{ url?: string }> };
+        }
+      | undefined;
+    const rawSourceUrl = details?.url || details?.stackTrace?.callFrames?.[0]?.url;
+    const sourceUrl =
+      typeof rawSourceUrl === 'string' && rawSourceUrl
+        ? scrubSensitiveUrl(rawSourceUrl)
+        : undefined;
     const text = (details?.exception?.description || details?.text || 'Uncaught exception').slice(
       0,
       500
     );
-    pushLimited(diag.console, { timestamp: Date.now(), level: 'exception', text });
+    pushLimited(diag.console, {
+      timestamp: Date.now(),
+      level: 'exception',
+      text,
+      ...(sourceUrl ? { sourceUrl } : {})
+    });
     return;
   }
 
@@ -163,25 +192,38 @@ export function handleDebuggerEvent(
 
 export function getDiagnostics(
   tabId: number,
-  opts: boolean | { clear?: boolean; includeSuccessPrefix?: string } = false
+  opts:
+    | boolean
+    | { clear?: boolean; includeSuccessPrefix?: string; includeExtensionErrors?: boolean } = false
 ): {
   console: ConsoleDiagnosticEntry[];
   network: NetworkDiagnosticEntry[];
   requests?: NetworkDiagnosticEntry[];
+  filteredExtensionErrors?: number;
 } {
   const clear = typeof opts === 'boolean' ? opts : Boolean(opts.clear);
   const prefix = typeof opts === 'object' ? opts.includeSuccessPrefix?.trim() || '' : '';
+  const includeExtensionErrors =
+    typeof opts === 'object' ? Boolean(opts.includeExtensionErrors) : false;
   const diag = tabDiagnostics.get(tabId);
   if (!diag) {
     return prefix ? { console: [], network: [], requests: [] } : { console: [], network: [] };
   }
+  const filteredExtensionErrors = includeExtensionErrors
+    ? 0
+    : diag.console.filter((entry) => isExtensionDiagnosticSource(entry)).length;
+  const visibleConsole = includeExtensionErrors
+    ? [...diag.console]
+    : diag.console.filter((entry) => !isExtensionDiagnosticSource(entry));
   const result: {
     console: ConsoleDiagnosticEntry[];
     network: NetworkDiagnosticEntry[];
     requests?: NetworkDiagnosticEntry[];
+    filteredExtensionErrors?: number;
   } = {
-    console: [...diag.console],
-    network: [...diag.network]
+    console: visibleConsole,
+    network: [...diag.network],
+    ...(filteredExtensionErrors > 0 ? { filteredExtensionErrors } : {})
   };
   if (prefix) {
     result.requests = diag.recentRequests.filter((r) => matchesRequestPrefix(r.url, prefix));

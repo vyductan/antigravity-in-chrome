@@ -27,6 +27,15 @@ export function resolveFinishTaskTargets(
   return sessions.map((s) => s.tabId);
 }
 
+export function isSameNavigationUrl(currentUrl: string | undefined, targetUrl: string): boolean {
+  if (!currentUrl) return false;
+  try {
+    return new URL(currentUrl).href === new URL(targetUrl).href;
+  } catch {
+    return false;
+  }
+}
+
 export function selectReusableTabCandidate(
   candidates: ReadonlyArray<ReusableTabCandidate>,
   targetUrl: string,
